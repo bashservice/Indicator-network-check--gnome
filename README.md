@@ -1,6 +1,8 @@
-# VPN Country Indicator
+# Indicator Network VPN Check 
 
 Lekka aplikacja dla Linuksa, która wyświetla w zasobniku systemowym publiczny adres IP oraz przypisany do niego kraj. Może być przydatna do sprawdzenia, czy połączenie VPN zmieniło widoczny z internetu adres IP.
+
+https://github.com/user-attachments/assets/4b6614f8-4e9b-47c6-ac01-5249425c9c7b
 
 ## Funkcje
 
