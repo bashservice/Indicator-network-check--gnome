@@ -49,8 +49,10 @@ class LinuxSystemMonitor:
     def __init__(self):
         self._prev_total = None
         self._prev_idle = None
+        self._prev_proc_total = None
         self._prev_proc_ticks = {}
         self._page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+        self.cpu_count = max(1, os.cpu_count() or 1)
 
     def _read_total_cpu_times(self):
         try:
@@ -81,7 +83,7 @@ class LinuxSystemMonitor:
         busy = max(0, delta_total - delta_idle)
         return min(100.0, (busy / delta_total) * 100.0)
 
-    def virtual_memory(self):
+    def memory_info(self):
         info = {}
         try:
             with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
@@ -93,14 +95,46 @@ class LinuxSystemMonitor:
         except OSError:
             pass
 
-        total = info.get("MemTotal", 0)
-        available = info.get("MemAvailable", info.get("MemFree", 0))
-        used = max(0, total - available)
-        percent = (used / total * 100.0) if total > 0 else 0.0
-        return {"total": total, "used": used, "percent": percent}
+        ram_total = info.get("MemTotal", 0)
+        ram_available = info.get("MemAvailable", info.get("MemFree", 0))
+        ram_used = max(0, ram_total - ram_available)
+        ram_percent = (ram_used / ram_total * 100.0) if ram_total > 0 else 0.0
+
+        swap_total = info.get("SwapTotal", 0)
+        swap_free = info.get("SwapFree", 0)
+        swap_used = max(0, swap_total - swap_free)
+        swap_percent = (swap_used / swap_total * 100.0) if swap_total > 0 else 0.0
+
+        return {
+            "ram_total": ram_total,
+            "ram_used": ram_used,
+            "ram_free": max(0, ram_available),
+            "ram_percent": ram_percent,
+            "swap_total": swap_total,
+            "swap_used": swap_used,
+            "swap_free": swap_free,
+            "swap_percent": swap_percent,
+        }
+
+    def virtual_memory(self):
+        m = self.memory_info()
+        return {"total": m["ram_total"], "used": m["ram_used"], "percent": m["ram_percent"]}
+
+    def _read_proc_swap_bytes(self, entry):
+        try:
+            status_raw = (entry / "status").read_text(encoding="utf-8", errors="replace")
+            for line in status_raw.splitlines():
+                if line.startswith("VmSwap:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+        except OSError:
+            pass
+        return 0
 
     def sample_processes_baseline(self):
-        self._read_total_cpu_times()
+        total_cpu, _ = self._read_total_cpu_times()
+        self._prev_proc_total = total_cpu
         try:
             for entry in Path("/proc").iterdir():
                 if not entry.name.isdigit():
@@ -122,13 +156,17 @@ class LinuxSystemMonitor:
 
     def top_processes(self, limit=5):
         total_cpu, _ = self._read_total_cpu_times()
-        delta_total = (
-            max(1, total_cpu - self._prev_total)
-            if self._prev_total is not None
-            else 1
-        )
-        mem_total = max(1, self.virtual_memory()["total"])
-        num_cpus = max(1, os.cpu_count() or 1)
+        if self._prev_proc_total is None:
+            self._prev_proc_total = total_cpu
+            delta_total = 0
+        else:
+            delta_total = max(0, total_cpu - self._prev_proc_total)
+            self._prev_proc_total = total_cpu
+
+        mem = self.memory_info()
+        mem_total = max(1, mem["ram_total"])
+        swap_total = max(1, mem["swap_total"])
+        num_cpus = self.cpu_count
 
         procs = []
         current_pids = set()
@@ -154,25 +192,31 @@ class LinuxSystemMonitor:
                 stime = int(fields[12])
                 rss_pages = int(fields[21])
                 rss_bytes = max(0, rss_pages) * self._page_size
+                swap_bytes = self._read_proc_swap_bytes(entry)
 
                 proc_ticks = utime + stime
                 prev_ticks = self._prev_proc_ticks.get(pid)
                 self._prev_proc_ticks[pid] = proc_ticks
 
-                if prev_ticks is None or self._prev_total is None:
+                if prev_ticks is None or delta_total <= 0:
                     cpu_pct = 0.0
                 else:
                     dp = max(0, proc_ticks - prev_ticks)
-                    cpu_pct = min(100.0, (dp / delta_total) * 100.0 * num_cpus)
+                    cpu_pct = (dp / delta_total) * 100.0 * num_cpus
 
                 ram_mb = rss_bytes / (1024 * 1024)
                 ram_pct = (rss_bytes / mem_total) * 100.0
+                swap_mb = swap_bytes / (1024 * 1024)
+                swap_pct = (swap_bytes / swap_total) * 100.0 if mem["swap_total"] > 0 else 0.0
+
                 procs.append({
                     "pid": pid,
                     "name": comm or "nieznany",
                     "cpu": cpu_pct,
                     "ram_mb": ram_mb,
                     "ram_pct": ram_pct,
+                    "swap_mb": swap_mb,
+                    "swap_pct": swap_pct,
                 })
             except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError, ValueError, OSError):
                 continue
@@ -183,7 +227,12 @@ class LinuxSystemMonitor:
 
         by_cpu = sorted(procs, key=lambda p: p["cpu"], reverse=True)[:limit]
         by_ram = sorted(procs, key=lambda p: p["ram_mb"], reverse=True)[:limit]
-        return by_cpu, by_ram
+        by_swap = sorted(
+            [p for p in procs if p["swap_mb"] > 0.1],
+            key=lambda p: p["swap_mb"],
+            reverse=True,
+        )[:limit]
+        return by_cpu, by_ram, by_swap
 
     def send_signal(self, pid, sig):
         os.kill(int(pid), sig)
@@ -269,13 +318,16 @@ state = {
     "busy": False,
     "cpu_total": 0.0,
     "ram_percent": 0.0,
+    "swap_percent": 0.0,
     "ufw_enabled": False,
 }
 
 indicator = None
 ufw_indicator = None
 status_item = None
+memory_summary_item = None
 resource_rows = {}
+swap_rows = []
 disk_menu = None
 services_menu = None
 autostart_menu = None
@@ -352,7 +404,7 @@ def scan_cleanup_preview():
     categories = [
         ("Package Caches (APT)", [Path("/var/cache/apt/archives")]),
         ("Crash Reports", [Path("/var/crash"), home / ".local" / "share" / "apport"]),
-        ("Application Logs (użytkownika)", [home / ".local" / "state"]),
+        ("Application Logs (uÅ¼ytkownika)", [home / ".local" / "state"]),
         (
             "Application & Browser Caches",
             [
@@ -381,16 +433,16 @@ def scan_cleanup_preview():
             seen.add(rp)
             cat_size += calc_path_size(p)
         grand_total += cat_size
-        lines.append(f"• {label}: {format_bytes(cat_size)}")
+        lines.append(f"â¢ {label}: {format_bytes(cat_size)}")
 
-    lines.append(f"\nŁącznie do odzyskania (podgląd): {format_bytes(grand_total)}")
-    lines.append("Tryb podglądu — nic nie zostało usunięte.")
+    lines.append(f"\nÅÄcznie do odzyskania (podglÄd): {format_bytes(grand_total)}")
+    lines.append("Tryb podglÄdu â nic nie zostaÅo usuniÄte.")
     return "\n".join(lines)
 
 
 def scan_cleanup_dialog(_item=None):
     summary = scan_cleanup_preview()
-    show_message("Czyszczenie dysku — podgląd (Skanuj)", summary, Gtk.MessageType.INFO)
+    show_message("Czyszczenie dysku â podglÄd (Skanuj)", summary, Gtk.MessageType.INFO)
 
 
 def get_ufw_status():
@@ -434,14 +486,14 @@ def update_top_bar_label():
 def refresh_firewall_status(_item=None):
     state["ufw_enabled"] = get_ufw_status()
     if firewall_status_item:
-        dot = "🟢" if state["ufw_enabled"] else "🔴"
+        dot = "ð¢" if state["ufw_enabled"] else "ð´"
         txt = "UFW: ON" if state["ufw_enabled"] else "UFW: OFF"
         firewall_status_item.set_label(f"{dot}  {txt}")
     if ufw_indicator:
         icon_name, icon_found = resolve_ufw_icon_name(state["ufw_enabled"])
         ufw_indicator.set_icon_full(
             icon_name,
-            "UFW włączony" if state["ufw_enabled"] else "UFW wyłączony",
+            "UFW wÅÄczony" if state["ufw_enabled"] else "UFW wyÅÄczony",
         )
         if icon_found:
             ufw_indicator.set_label("", "")
@@ -455,7 +507,7 @@ def restart_ufw(_item=None):
     ufw = shutil.which("ufw")
 
     if not pkexec or not ufw:
-        show_message("Błąd", "Nie znaleziono pkexec lub ufw.", Gtk.MessageType.WARNING)
+        show_message("BÅÄd", "Nie znaleziono pkexec lub ufw.", Gtk.MessageType.WARNING)
         return
 
     question = Gtk.MessageDialog(
@@ -463,9 +515,9 @@ def restart_ufw(_item=None):
         modal=True,
         message_type=Gtk.MessageType.QUESTION,
         buttons=Gtk.ButtonsType.YES_NO,
-        text="Zrestartować firewall (UFW)?",
+        text="ZrestartowaÄ firewall (UFW)?",
     )
-    question.format_secondary_text("Przeładuje reguły zapory sieciowej UFW.")
+    question.format_secondary_text("PrzeÅaduje reguÅy zapory sieciowej UFW.")
     answer = question.run()
     question.destroy()
 
@@ -480,7 +532,7 @@ def restart_ufw(_item=None):
     else:
         show_message(
             "Firewall (UFW)",
-            output or "Nie udało się zrestartować UFW albo operację anulowano.",
+            output or "Nie udaÅo siÄ zrestartowaÄ UFW albo operacjÄ anulowano.",
             Gtk.MessageType.WARNING,
         )
 
@@ -495,7 +547,7 @@ def fetch_bytes(url, timeout=8, limit=300_000):
         data = response.read(limit + 1)
 
     if len(data) > limit:
-        raise ValueError("Odpowiedź jest za duża.")
+        raise ValueError("OdpowiedÅº jest za duÅ¼a.")
 
     return data
 
@@ -520,14 +572,26 @@ def make_placeholder():
 
 def get_tier_dot(value):
     if value < 25.0:
-        return "🟢"
+        return "ð¢"
     if value < 50.0:
-        return "🔵"
+        return "ðµ"
     if value < 75.0:
-        return "🟡"
+        return "ð¡"
     if value < 100.0:
-        return "🟠"
-    return "🔴"
+        return "ð "
+    return "ð´"
+
+
+def get_process_cpu_dot(cpu_pct):
+    if cpu_pct < 25.0:
+        return "ð¢"
+    if cpu_pct < 50.0:
+        return "ðµ"
+    if cpu_pct < 100.0:
+        return "ð¡"
+    if cpu_pct < 200.0:
+        return "ð "
+    return "ð´"
 
 
 def build_country_flag_filename(code, country_name=""):
@@ -557,7 +621,7 @@ def get_flag_path(code, country_name=""):
     try:
         data = fetch_bytes(f"https://flagcdn.com/{key.lower()}.svg")
         if b"<svg" not in data[:2000]:
-            raise ValueError("Serwer nie zwrócił pliku SVG.")
+            raise ValueError("Serwer nie zwrÃ³ciÅ pliku SVG.")
 
         temporary = path.with_suffix(".tmp")
         temporary.write_bytes(data)
@@ -572,11 +636,11 @@ def get_flag_path(code, country_name=""):
 
 def country_label(code, api_name):
     if code == "PL":
-        return "PL — Polska"
+        return "PL â Polska"
     if code == "US":
-        return "US — USA"
+        return "US â USA"
 
-    return f"{code} — {api_name or 'kraj nierozpoznany'}"
+    return f"{code} â {api_name or 'kraj nierozpoznany'}"
 
 
 def update_status():
@@ -587,7 +651,7 @@ def update_status():
         flag_note = " (brak flagi)" if state["flag_missing"] else ""
         status_item.set_label(f"{state['country']}{flag_note} | IP: {state['ip']}")
     else:
-        status_item.set_label("Kraj/IP: sprawdzanie…")
+        status_item.set_label("Kraj/IP: sprawdzanieâ¦")
 
 
 def show_message(title, text, kind=Gtk.MessageType.INFO):
@@ -624,14 +688,60 @@ def run_command(args, timeout=8):
         return 124, f"Przekroczono limit czasu: {' '.join(args)}"
 
 
+def flush_swap(_item=None):
+    mem = sysmon.memory_info()
+    if mem["swap_used"] <= 0:
+        show_message("PamiÄÄ Swap", "Swap jest juÅ¼ pusty (0 MB uÅ¼ycia).")
+        return
+
+    if mem["ram_free"] < mem["swap_used"]:
+        show_message(
+            "PamiÄÄ Swap",
+            f"Uwaga: wolnego RAM-u ({mem['ram_free'] / (1024**2):.0f} MB) "
+            f"jest mniej niÅ¼ zajÄtego swapu ({mem['swap_used'] / (1024**2):.0f} MB).\n"
+            "Zwolnienie swapu moÅ¼e spowolniÄ system lub zakoÅczyÄ ciÄÅ¼kie procesy (np. LLM).",
+            Gtk.MessageType.WARNING,
+        )
+
+    pkexec = shutil.which("pkexec")
+    swapoff = shutil.which("swapoff")
+    swapon = shutil.which("swapon")
+    if not pkexec or not swapoff or not swapon:
+        show_message("BÅÄd", "Nie znaleziono pkexec, swapoff lub swapon.", Gtk.MessageType.WARNING)
+        return
+
+    question = Gtk.MessageDialog(
+        transient_for=None,
+        modal=True,
+        message_type=Gtk.MessageType.QUESTION,
+        buttons=Gtk.ButtonsType.YES_NO,
+        text="ZwolniÄ pamiÄÄ Swap?",
+    )
+    question.format_secondary_text(
+        "Wykonuje swapoff -a oraz swapon -a, przenoszÄc dane ze swapu z powrotem do RAM."
+    )
+    answer = question.run()
+    question.destroy()
+
+    if answer != Gtk.ResponseType.YES:
+        return
+
+    code, out = run_command([pkexec, "sh", "-c", f"{swapoff} -a && {swapon} -a"], timeout=60)
+    GLib.idle_add(refresh_resource_monitor)
+    if code == 0:
+        show_message("PamiÄÄ Swap", "Zwolniono swap i ponownie go aktywowano.")
+    else:
+        show_message("PamiÄÄ Swap", out or "Nie udaÅo siÄ zwolniÄ swapu.", Gtk.MessageType.WARNING)
+
+
 def network_diagnostics(_item):
-    lines = ["=== Usługi ==="]
+    lines = ["=== UsÅugi ==="]
 
     for service in ("NetworkManager", "systemd-resolved"):
         _, output = run_command(["systemctl", "is-active", service])
         lines.append(f"{service}: {output or 'brak wyniku'}")
 
-    lines.append("\n=== Aktywne połączenia VPN ===")
+    lines.append("\n=== Aktywne poÅÄczenia VPN ===")
     _, active = run_command([
         "nmcli", "-t", "-f", "TYPE,NAME,DEVICE",
         "connection", "show", "--active",
@@ -684,13 +794,13 @@ def network_diagnostics(_item):
         + (
             "odpowiada"
             if ping_code == 0
-            else "brak odpowiedzi; ping może być blokowany"
+            else "brak odpowiedzi; ping moÅ¼e byÄ blokowany"
         )
     )
 
     dns_code, _ = run_command(["getent", "ahosts", "example.com"])
     lines.append(
-        "DNS example.com: " + ("działa" if dns_code == 0 else "nie działa")
+        "DNS example.com: " + ("dziaÅa" if dns_code == 0 else "nie dziaÅa")
     )
 
     show_message("Diagnostyka sieci", "\n".join(lines))
@@ -712,7 +822,7 @@ def reconnect_wifi(_item):
     if not wifi_device:
         show_message(
             "Wi-Fi",
-            "Nie wykryto karty Wi-Fi zarządzanej przez NetworkManager.",
+            "Nie wykryto karty Wi-Fi zarzÄdzanej przez NetworkManager.",
         )
         return
 
@@ -725,11 +835,11 @@ def reconnect_wifi(_item):
     )
 
     if code == 0:
-        show_message("Wi-Fi", f"Połączono ponownie przez {wifi_device}.\n{output}")
+        show_message("Wi-Fi", f"PoÅÄczono ponownie przez {wifi_device}.\n{output}")
     else:
         show_message(
             "Wi-Fi",
-            f"Nie udało się połączyć przez {wifi_device}.\n{output}",
+            f"Nie udaÅo siÄ poÅÄczyÄ przez {wifi_device}.\n{output}",
             Gtk.MessageType.WARNING,
         )
 
@@ -739,7 +849,7 @@ def restart_service(service):
     systemctl = shutil.which("systemctl")
 
     if not pkexec or not systemctl:
-        show_message("Błąd", "Nie znaleziono pkexec lub systemctl.")
+        show_message("BÅÄd", "Nie znaleziono pkexec lub systemctl.")
         return
 
     question = Gtk.MessageDialog(
@@ -747,11 +857,11 @@ def restart_service(service):
         modal=True,
         message_type=Gtk.MessageType.WARNING,
         buttons=Gtk.ButtonsType.YES_NO,
-        text=f"Zrestartować usługę {service}?",
+        text=f"ZrestartowaÄ usÅugÄ {service}?",
     )
     question.format_secondary_text(
-        "Restart NetworkManagera może na chwilę rozłączyć internet "
-        "i wpłynąć na Waydroida lub Multipassa."
+        "Restart NetworkManagera moÅ¼e na chwilÄ rozÅÄczyÄ internet "
+        "i wpÅynÄÄ na Waydroida lub Multipassa."
     )
 
     answer = question.run()
@@ -766,11 +876,11 @@ def restart_service(service):
     )
 
     if code == 0:
-        show_message("Usługa", f"Zrestartowano: {service}")
+        show_message("UsÅuga", f"Zrestartowano: {service}")
     else:
         show_message(
-            "Błąd",
-            output or "Operacja została anulowana albo nie powiodła się.",
+            "BÅÄd",
+            output or "Operacja zostaÅa anulowana albo nie powiodÅa siÄ.",
             Gtk.MessageType.WARNING,
         )
 
@@ -780,7 +890,7 @@ def control_monitored_service(service, action):
     systemctl = shutil.which("systemctl")
 
     if not pkexec or not systemctl:
-        show_message("Błąd", "Nie znaleziono pkexec lub systemctl.")
+        show_message("BÅÄd", "Nie znaleziono pkexec lub systemctl.")
         return
 
     code, output = run_command(
@@ -789,11 +899,11 @@ def control_monitored_service(service, action):
     )
 
     if code == 0:
-        show_message("Usługa", f"Wykonano '{action}' dla: {service}")
+        show_message("UsÅuga", f"Wykonano '{action}' dla: {service}")
     else:
         show_message(
-            "Błąd",
-            output or f"Nie udało się wykonać '{action}' dla {service}.",
+            "BÅÄd",
+            output or f"Nie udaÅo siÄ wykonaÄ '{action}' dla {service}.",
             Gtk.MessageType.WARNING,
         )
 
@@ -808,7 +918,7 @@ def refresh_services_menu():
         services_menu.remove(child)
 
     if not MONITORED_SERVICES:
-        empty = Gtk.MenuItem(label="Brak skonfigurowanych usług")
+        empty = Gtk.MenuItem(label="Brak skonfigurowanych usÅug")
         empty.set_sensitive(False)
         services_menu.append(empty)
         services_menu.show_all()
@@ -818,7 +928,7 @@ def refresh_services_menu():
         code, status_out = run_command(["systemctl", "is-active", service], timeout=4)
         active_text = status_out.splitlines()[0] if status_out else "unknown"
         is_active = (code == 0 and active_text == "active")
-        dot = "🟢" if is_active else "⚪"
+        dot = "ð¢" if is_active else "âª"
 
         row = Gtk.MenuItem(label=f"{dot}  {service} ({active_text})")
         sub = Gtk.Menu()
@@ -847,14 +957,14 @@ def refresh_services_menu():
         )
         sub.append(item_restart)
 
-        item_disable = Gtk.MenuItem(label="Wyłącz autostart (disable)")
+        item_disable = Gtk.MenuItem(label="WyÅÄcz autostart (disable)")
         item_disable.connect(
             "activate",
             lambda _w, s=service: control_monitored_service(s, "disable"),
         )
         sub.append(item_disable)
 
-        item_enable = Gtk.MenuItem(label="Włącz autostart (enable)")
+        item_enable = Gtk.MenuItem(label="WÅÄcz autostart (enable)")
         item_enable.connect(
             "activate",
             lambda _w, s=service: control_monitored_service(s, "enable"),
@@ -941,7 +1051,7 @@ def set_autostart_enabled(desktop_path, enable):
     except Exception as err:
         show_message(
             "Autostart",
-            f"Nie udało się zmienić stanu {desktop_path.name}:\n{err}",
+            f"Nie udaÅo siÄ zmieniÄ stanu {desktop_path.name}:\n{err}",
             Gtk.MessageType.WARNING,
         )
 
@@ -950,7 +1060,7 @@ def add_autostart_dialog(_item=None):
     AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
 
     dialog = Gtk.Dialog(
-        title="Dodaj aplikację do autostartu",
+        title="Dodaj aplikacjÄ do autostartu",
         transient_for=None,
         modal=True,
     )
@@ -967,7 +1077,7 @@ def add_autostart_dialog(_item=None):
     content.set_margin_end(12)
 
     search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-    ent_search = Gtk.Entry(placeholder_text="Szukaj w .desktop (np. firefox, calculator…)")
+    ent_search = Gtk.Entry(placeholder_text="Szukaj w .desktop (np. firefox, calculatorâ¦)")
     btn_search = Gtk.Button(label="Szukaj .desktop")
     search_box.pack_start(ent_search, True, True, 0)
     search_box.pack_start(btn_search, False, False, 0)
@@ -993,10 +1103,10 @@ def add_autostart_dialog(_item=None):
     lbl_name = Gtk.Label(label="Nazwa aplikacji:", xalign=0)
     ent_name = Gtk.Entry()
 
-    lbl_exec = Gtk.Label(label="Polecenie / ścieżka:", xalign=0)
+    lbl_exec = Gtk.Label(label="Polecenie / ÅcieÅ¼ka:", xalign=0)
     exec_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     ent_exec = Gtk.Entry()
-    btn_browse = Gtk.Button(label="Przeglądaj…")
+    btn_browse = Gtk.Button(label="PrzeglÄdajâ¦")
 
     def run_search(_w=None):
         store.clear()
@@ -1070,7 +1180,7 @@ def add_autostart_dialog(_item=None):
         return
 
     if not raw_exec:
-        show_message("Autostart", "Podaj polecenie lub ścieżkę programu.", Gtk.MessageType.WARNING)
+        show_message("Autostart", "Podaj polecenie lub ÅcieÅ¼kÄ programu.", Gtk.MessageType.WARNING)
         return
 
     base_name = raw_slug or raw_name or Path(raw_exec.split()[0]).stem
@@ -1097,7 +1207,7 @@ def add_autostart_dialog(_item=None):
         refresh_autostart_menu()
         show_message("Autostart", f"Zapisano wpis:\n{target_path}")
     except Exception as err:
-        show_message("Autostart", f"Nie udało się zapisać pliku:\n{err}", Gtk.MessageType.WARNING)
+        show_message("Autostart", f"Nie udaÅo siÄ zapisaÄ pliku:\n{err}", Gtk.MessageType.WARNING)
 
 
 def open_autostart_folder(_item=None):
@@ -1124,14 +1234,14 @@ def create_backup_now(_item=None):
         show_message(
             "Backup autostart",
             f"Utworzono backup:\n{dest_dir}\n\n"
-            f"Zawartość kopii:\n"
-            f"• autostart/*.desktop ({copied_count} wpisów)\n"
-            f"• config.json",
+            f"ZawartoÅÄ kopii:\n"
+            f"â¢ autostart/*.desktop ({copied_count} wpisÃ³w)\n"
+            f"â¢ config.json",
         )
     except Exception as err:
         show_message(
             "Backup autostart",
-            f"Nie udało się utworzyć backupu:\n{err}",
+            f"Nie udaÅo siÄ utworzyÄ backupu:\n{err}",
             Gtk.MessageType.WARNING,
         )
 
@@ -1148,7 +1258,7 @@ def get_latest_backup_dir():
 def restore_latest_backup(_item=None):
     latest = get_latest_backup_dir()
     if not latest:
-        show_message("Backup autostart", "Nie znaleziono żadnego backupu.", Gtk.MessageType.INFO)
+        show_message("Backup autostart", "Nie znaleziono Å¼adnego backupu.", Gtk.MessageType.INFO)
         return
 
     question = Gtk.MessageDialog(
@@ -1156,11 +1266,11 @@ def restore_latest_backup(_item=None):
         modal=True,
         message_type=Gtk.MessageType.QUESTION,
         buttons=Gtk.ButtonsType.YES_NO,
-        text="Przywrócić najnowszy backup?",
+        text="PrzywrÃ³ciÄ najnowszy backup?",
     )
     question.format_secondary_text(
-        f"Źródło: {latest}\n"
-        "Przywróci pliki autostartu (*.desktop) do ~/.config/autostart oraz config.json."
+        f"Å¹rÃ³dÅo: {latest}\n"
+        "PrzywrÃ³ci pliki autostartu (*.desktop) do ~/.config/autostart oraz config.json."
     )
     answer = question.run()
     question.destroy()
@@ -1186,13 +1296,13 @@ def restore_latest_backup(_item=None):
         refresh_autostart_menu()
         show_message(
             "Backup autostart",
-            f"Przywrócono backup z:\n{latest}\n"
-            f"Przywróconych wpisów autostartu: {restored_autostart}",
+            f"PrzywrÃ³cono backup z:\n{latest}\n"
+            f"PrzywrÃ³conych wpisÃ³w autostartu: {restored_autostart}",
         )
     except Exception as err:
         show_message(
             "Backup autostart",
-            f"Błąd podczas przywracania backupu:\n{err}",
+            f"BÅÄd podczas przywracania backupu:\n{err}",
             Gtk.MessageType.WARNING,
         )
 
@@ -1209,26 +1319,26 @@ def refresh_autostart_menu():
     for child in autostart_menu.get_children():
         autostart_menu.remove(child)
 
-    add_item = Gtk.MenuItem(label="➕  Dodaj aplikację do autostartu…")
+    add_item = Gtk.MenuItem(label="â  Dodaj aplikacjÄ do autostartuâ¦")
     add_item.connect("activate", add_autostart_dialog)
     autostart_menu.append(add_item)
 
-    open_item = Gtk.MenuItem(label="📁  Otwórz folder ~/.config/autostart")
+    open_item = Gtk.MenuItem(label="ð  OtwÃ³rz folder ~/.config/autostart")
     open_item.connect("activate", open_autostart_folder)
     autostart_menu.append(open_item)
 
     backup_sub_item = Gtk.MenuItem(label="Backup autostart")
     backup_sub_menu = Gtk.Menu()
 
-    item_backup_now = Gtk.MenuItem(label="Utwórz backup teraz")
+    item_backup_now = Gtk.MenuItem(label="UtwÃ³rz backup teraz")
     item_backup_now.connect("activate", create_backup_now)
     backup_sub_menu.append(item_backup_now)
 
-    item_restore_latest = Gtk.MenuItem(label="Przywróć najnowszy backup")
+    item_restore_latest = Gtk.MenuItem(label="PrzywrÃ³Ä najnowszy backup")
     item_restore_latest.connect("activate", restore_latest_backup)
     backup_sub_menu.append(item_restore_latest)
 
-    item_open_backups = Gtk.MenuItem(label="Otwórz folder backupów")
+    item_open_backups = Gtk.MenuItem(label="OtwÃ³rz folder backupÃ³w")
     item_open_backups.connect("activate", open_backups_folder)
     backup_sub_menu.append(item_open_backups)
 
@@ -1257,12 +1367,12 @@ def refresh_autostart_menu():
         if not info:
             continue
 
-        dot = "🟢" if info["enabled"] else "⚪"
-        status_txt = "włączony" if info["enabled"] else "wyłączony"
+        dot = "ð¢" if info["enabled"] else "âª"
+        status_txt = "wÅÄczony" if info["enabled"] else "wyÅÄczony"
         row = Gtk.MenuItem(label=f"{dot}  {info['name']} ({status_txt})")
 
         sub = Gtk.Menu()
-        item_on = Gtk.MenuItem(label="Włącz przy starcie")
+        item_on = Gtk.MenuItem(label="WÅÄcz przy starcie")
         item_on.set_sensitive(not info["enabled"])
         item_on.connect(
             "activate",
@@ -1270,7 +1380,7 @@ def refresh_autostart_menu():
         )
         sub.append(item_on)
 
-        item_off = Gtk.MenuItem(label="Wyłącz przy starcie")
+        item_off = Gtk.MenuItem(label="WyÅÄcz przy starcie")
         item_off.set_sensitive(info["enabled"])
         item_off.connect(
             "activate",
@@ -1291,9 +1401,9 @@ def refresh_disks_menu():
     for child in disk_menu.get_children():
         disk_menu.remove(child)
 
-    cleanup_item = Gtk.MenuItem(label="🧹  Czyszczenie dysku")
+    cleanup_item = Gtk.MenuItem(label="ð§¹  Czyszczenie dysku")
     cleanup_sub = Gtk.Menu()
-    scan_item = Gtk.MenuItem(label="🔍  Skanuj (podgląd)")
+    scan_item = Gtk.MenuItem(label="ð  Skanuj (podglÄd)")
     scan_item.connect("activate", scan_cleanup_dialog)
     cleanup_sub.append(scan_item)
     cleanup_item.set_submenu(cleanup_sub)
@@ -1303,14 +1413,14 @@ def refresh_disks_menu():
     entries = sysmon.disk_partitions()
 
     if not entries:
-        item = Gtk.MenuItem(label="Brak dostępnych partycji")
+        item = Gtk.MenuItem(label="Brak dostÄpnych partycji")
         item.set_sensitive(False)
         disk_menu.append(item)
     else:
         for part in entries:
             dot = get_tier_dot(part["percent"])
             label = (
-                f"{dot}  {part['mountpoint']} — "
+                f"{dot}  {part['mountpoint']} â "
                 f"{part['used_gb']:.1f} / {part['total_gb']:.1f} GB ({part['percent']:.0f}%)"
             )
             item = Gtk.MenuItem(label=label)
@@ -1330,19 +1440,19 @@ def send_process_signal(pid, name, action_label, sig):
     except ProcessLookupError:
         show_message(
             "Proces",
-            f"Proces {name} (PID {pid}) już nie istnieje.",
+            f"Proces {name} (PID {pid}) juÅ¼ nie istnieje.",
             Gtk.MessageType.INFO,
         )
     except PermissionError:
         show_message(
-            "Brak uprawnień",
-            f"Nie można wykonać akcji '{action_label}' dla {name} (PID {pid}).",
+            "Brak uprawnieÅ",
+            f"Nie moÅ¼na wykonaÄ akcji '{action_label}' dla {name} (PID {pid}).",
             Gtk.MessageType.WARNING,
         )
     except Exception as err:
         show_message(
-            "Błąd",
-            f"Nie udało się wykonać '{action_label}' dla PID {pid}:\n{err}",
+            "BÅÄd",
+            f"Nie udaÅo siÄ wykonaÄ '{action_label}' dla PID {pid}:\n{err}",
             Gtk.MessageType.WARNING,
         )
 
@@ -1354,7 +1464,7 @@ def finish_check(result):
         if state["country"]:
             update_status()
         else:
-            status_item.set_label("Kraj/IP: błąd sprawdzania")
+            status_item.set_label("Kraj/IP: bÅÄd sprawdzania")
         return False
 
     if result["kind"] == "same":
@@ -1369,7 +1479,7 @@ def finish_check(result):
 
     indicator.set_icon_full(
         str(state["icon"]),
-        f"{state['country']} — publiczny adres IP {state['ip']}",
+        f"{state['country']} â publiczny adres IP {state['ip']}",
     )
     update_top_bar_label()
     update_status()
@@ -1397,7 +1507,7 @@ def check_worker():
 
             code = (data.get("country_code") or "").upper()
             if not re.fullmatch(r"[A-Z]{2}", code):
-                raise ValueError("Nie udało się odczytać kodu kraju.")
+                raise ValueError("Nie udaÅo siÄ odczytaÄ kodu kraju.")
 
             country_name = data.get("country_name") or ""
             flag_path, flag_missing = get_flag_path(code, country_name)
@@ -1439,13 +1549,27 @@ def refresh_resource_monitor():
         return True
 
     state["cpu_total"] = sysmon.cpu_percent()
-    memory = sysmon.virtual_memory()
-    state["ram_percent"] = memory["percent"]
+    memory = sysmon.memory_info()
+    state["ram_percent"] = memory["ram_percent"]
+    state["swap_percent"] = memory["swap_percent"]
 
     update_top_bar_label()
     refresh_firewall_status()
 
-    by_cpu, by_ram = sysmon.top_processes(limit=5)
+    if memory_summary_item:
+        ram_dot = get_tier_dot(memory["ram_percent"])
+        swap_dot = get_tier_dot(memory["swap_percent"])
+        ram_used_gb = memory["ram_used"] / (1024 ** 3)
+        ram_tot_gb = memory["ram_total"] / (1024 ** 3)
+        swap_used_mb = memory["swap_used"] / (1024 ** 2)
+        swap_tot_mb = memory["swap_total"] / (1024 ** 2)
+        memory_summary_item.set_label(
+            f"{ram_dot} RAM: {ram_used_gb:.1f}/{ram_tot_gb:.1f} GB ({memory['ram_percent']:.0f}%)  |  "
+            f"{swap_dot} Swap: {swap_used_mb:.0f}/{swap_tot_mb:.0f} MB ({memory['swap_percent']:.0f}%)"
+        )
+
+    by_cpu, by_ram, by_swap = sysmon.top_processes(limit=5)
+    cores = sysmon.cpu_count
 
     for index, proc in enumerate(by_cpu):
         entry = resource_rows.get(f"cpu_{index}")
@@ -1453,9 +1577,9 @@ def refresh_resource_monitor():
             continue
         entry["pid"] = proc["pid"]
         entry["name"] = proc["name"]
-        dot = get_tier_dot(proc["cpu"])
+        dot = get_process_cpu_dot(proc["cpu"])
         entry["item"].set_label(
-            f'{dot}  {proc["cpu"]:5.1f}%  {proc["name"]} (PID {proc["pid"]})'
+            f'{dot}  {proc["cpu"]:5.1f}%/{cores} rdzeni  {proc["name"]} (PID {proc["pid"]})'
         )
 
     for index, proc in enumerate(by_ram):
@@ -1468,6 +1592,21 @@ def refresh_resource_monitor():
         entry["item"].set_label(
             f'{dot}  {proc["ram_mb"]:6.0f} MB ({proc["ram_pct"]:4.1f}%)  {proc["name"]} (PID {proc["pid"]})'
         )
+
+    for index in range(5):
+        if index >= len(swap_rows):
+            break
+        row_item = swap_rows[index]
+        if index < len(by_swap):
+            sproc = by_swap[index]
+            sdot = get_tier_dot(sproc["swap_pct"])
+            row_item.set_label(
+                f'{sdot}  {sproc["swap_mb"]:6.0f} MB ({sproc["swap_pct"]:4.1f}%)  {sproc["name"]} (PID {sproc["pid"]})'
+            )
+            row_item.show()
+        else:
+            row_item.set_label("âª  Brak procesÃ³w uÅ¼ywajÄcych Swap")
+            row_item.set_visible(index == 0)
 
     return True
 
@@ -1496,7 +1635,7 @@ def make_action_item(label, icon_name, entry, sig):
 
 
 def build_process_row(key):
-    item = Gtk.MenuItem(label="🟢  Zbieranie danych…")
+    item = Gtk.MenuItem(label="ð¢  Zbieranie danychâ¦")
 
     entry = {
         "item": item,
@@ -1520,11 +1659,11 @@ def build_firewall_menu():
 
     firewall_menu = Gtk.Menu()
 
-    firewall_status_item = Gtk.MenuItem(label="UFW: sprawdzanie…")
+    firewall_status_item = Gtk.MenuItem(label="UFW: sprawdzanieâ¦")
     firewall_status_item.set_sensitive(False)
     firewall_menu.append(firewall_status_item)
 
-    item_fw_refresh = Gtk.MenuItem(label="Odśwież")
+    item_fw_refresh = Gtk.MenuItem(label="OdÅwieÅ¼")
     item_fw_refresh.connect("activate", refresh_firewall_status)
     firewall_menu.append(item_fw_refresh)
 
@@ -1536,26 +1675,26 @@ def build_firewall_menu():
 
 
 def build_menu():
-    global status_item, disk_menu, services_menu, autostart_menu
+    global status_item, memory_summary_item, swap_rows, disk_menu, services_menu, autostart_menu
 
     menu = Gtk.Menu()
 
-    status_item = Gtk.MenuItem(label="Kraj/IP: sprawdzanie…")
+    status_item = Gtk.MenuItem(label="Kraj/IP: sprawdzanieâ¦")
     status_item.set_sensitive(False)
     menu.append(status_item)
 
-    item_check = Gtk.MenuItem(label="Sprawdź teraz")
+    item_check = Gtk.MenuItem(label="SprawdÅº teraz")
     item_check.connect("activate", start_check)
     menu.append(item_check)
 
-    network_item = Gtk.MenuItem(label="Sieć")
+    network_item = Gtk.MenuItem(label="SieÄ")
     network_menu = Gtk.Menu()
 
     item_diag = Gtk.MenuItem(label="Diagnostyka sieci")
     item_diag.connect("activate", network_diagnostics)
     network_menu.append(item_diag)
 
-    item_wifi = Gtk.MenuItem(label="Połącz ponownie Wi-Fi")
+    item_wifi = Gtk.MenuItem(label="PoÅÄcz ponownie Wi-Fi")
     item_wifi.connect("activate", reconnect_wifi)
     network_menu.append(item_wifi)
 
@@ -1583,19 +1722,40 @@ def build_menu():
     resource_item = Gtk.MenuItem(label="Monitor CPU / RAM")
     resource_menu = Gtk.Menu()
 
-    cpu_heading = Gtk.MenuItem(label="Największe użycie CPU")
+    memory_summary_item = Gtk.MenuItem(label="RAM: â  |  Swap: â")
+    memory_summary_item.set_sensitive(False)
+    resource_menu.append(memory_summary_item)
+
+    item_flush_swap = Gtk.MenuItem(label="â»ï¸  Zwolnij Swap (swapoff / swapon)")
+    item_flush_swap.connect("activate", flush_swap)
+    resource_menu.append(item_flush_swap)
+
+    resource_menu.append(Gtk.SeparatorMenuItem())
+
+    cpu_heading = Gtk.MenuItem(label=f"NajwiÄksze uÅ¼ycie CPU (rdzeni: {sysmon.cpu_count})")
     cpu_heading.set_sensitive(False)
     resource_menu.append(cpu_heading)
 
     for index in range(5):
         resource_menu.append(build_process_row(f"cpu_{index}"))
 
-    ram_heading = Gtk.MenuItem(label="Największe użycie RAM")
+    ram_heading = Gtk.MenuItem(label="NajwiÄksze uÅ¼ycie RAM")
     ram_heading.set_sensitive(False)
     resource_menu.append(ram_heading)
 
     for index in range(5):
         resource_menu.append(build_process_row(f"ram_{index}"))
+
+    swap_heading = Gtk.MenuItem(label="NajwiÄksze uÅ¼ycie Swap")
+    swap_heading.set_sensitive(False)
+    resource_menu.append(swap_heading)
+
+    swap_rows = []
+    for _ in range(5):
+        srow = Gtk.MenuItem(label="âª  Zbieranie danych Swapâ¦")
+        srow.set_sensitive(False)
+        resource_menu.append(srow)
+        swap_rows.append(srow)
 
     resource_item.set_submenu(resource_menu)
     menu.append(resource_item)
@@ -1605,7 +1765,7 @@ def build_menu():
     disk_item.set_submenu(disk_menu)
     menu.append(disk_item)
 
-    services_item = Gtk.MenuItem(label="Usługi")
+    services_item = Gtk.MenuItem(label="UsÅugi")
     services_menu = Gtk.Menu()
     services_item.set_submenu(services_menu)
     menu.append(services_item)
@@ -1615,7 +1775,7 @@ def build_menu():
     autostart_item.set_submenu(autostart_menu)
     menu.append(autostart_item)
 
-    item_quit = Gtk.MenuItem(label="Wyjście")
+    item_quit = Gtk.MenuItem(label="WyjÅcie")
     item_quit.connect("activate", Gtk.main_quit)
     menu.append(item_quit)
 
@@ -1631,7 +1791,7 @@ def build_menu():
 def build_ufw_indicator_menu():
     menu = Gtk.Menu()
 
-    item_fw_refresh = Gtk.MenuItem(label="Odśwież status UFW")
+    item_fw_refresh = Gtk.MenuItem(label="OdÅwieÅ¼ status UFW")
     item_fw_refresh.connect("activate", refresh_firewall_status)
     menu.append(item_fw_refresh)
 
