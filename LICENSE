@@ -1,0 +1,52 @@
+MIT License
+
+Copyright (c) 2026 [Twoje Imię / Nick]
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+============================================================================
+DODATKOWE INFORMACJE LICENCYJNE I ORGANIZACYJNE (NIE STANOWIĄ PORADY PRAWNEJ)
+============================================================================
+
+1. Komponenty i licencje użyte w projekcie:
+   - Kod własny projektu (w tym wbudowany monitor systemowy LinuxSystemMonitor
+     oparty o /proc oraz os.statvfs): udostępniany na warunkach licencji MIT.
+   - Python oraz biblioteka standardowa (configparser, datetime, ipaddress,
+     json, os, re, shutil, signal, subprocess, threading, urllib.request,
+     pathlib): podlegają Python Software Foundation License (PSF License).
+   - GTK 3 / GLib / PyGObject (gi) / AyatanaAppIndicator3: biblioteki
+     zewnętrzne udostępniane na licencjach z rodziny LGPL / GPL (w tym LGPL
+     dla GTK/GLib/PyGObject oraz LGPL-3.0 / GPL-3.0 w ekosystemie Ayatana).
+     Skrypt korzysta z nich dynamicznie przez GObject Introspection i nie
+     kopiuje ich kodu źródłowego do pliku skryptu.
+   - Zewnętrzne programy systemowe (m.in. systemctl, nmcli, ip, ping, ufw,
+     grep, pkexec, xdg-open, swapoff, swapon) wywoływane przez podprocesy
+     podlegają licencjom swoich autorów oraz dystrybucji Linuksa.
+
+2. Zewnętrzne źródła sieciowe i możliwość zmian w przyszłości:
+   - Skrypt obsługuje działanie offline w zakresie funkcji lokalnych, a w
+     zakresie funkcji sieciowych odpytuje zewnętrzne usługi (IP, geolokalizacja,
+     flagi SVG). Licencje bibliotek, narzędzi systemowych oraz regulaminy i
+     dostępność zewnętrznych usług mogą ulec zmianie w przyszłości.
+
+3. Praca hybrydowa (człowiek + AI):
+   - Projekt rozwijany jest w modelu hybrydowym (koncepcja, dobór funkcji,
+     testowanie i decyzje projektowe po stronie autora, przy wsparciu AI przy
+     generowaniu i porządkowaniu kodu). W zakresie dopuszczonym prawem wkład
+     powstały przy udziale AI udostępniany jest na warunkach licencji MIT.
