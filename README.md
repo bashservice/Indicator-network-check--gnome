@@ -1,4 +1,5 @@
 
+
 # Indicator Network VPN Check
 
 Lekka aplikacja dla Linuksa, która wyświetla w zasobniku systemowym publiczny adres IP oraz przypisany do niego kraj. Może być przydatna do sprawdzenia, czy połączenie VPN zmieniło widoczny z internetu adres IP. Wraz z rozwojem projektu wskaźnik rozrósł się o lokalny monitor zasobów (CPU, RAM oraz Swap), podgląd dysków z bezpiecznym podglądem czyszczenia, zarządzanie wybranymi usługami `systemd`, obsługę autostartu z kopiami zapasowymi oraz niezależny wskaźnik zapory sieciowej UFW.
@@ -13,6 +14,8 @@ Lekka aplikacja dla Linuksa, która wyświetla w zasobniku systemowym publiczny 
     </td>
   </tr>
 </table>
+
+https://github.com/user-attachments/assets/eafd2327-a7ef-46dd-ab49-e14a821e453d
 
 ## Funkcje
 
