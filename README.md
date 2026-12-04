@@ -3,7 +3,16 @@
 
 Lekka aplikacja dla Linuksa, która wyświetla w zasobniku systemowym publiczny adres IP oraz przypisany do niego kraj. Może być przydatna do sprawdzenia, czy połączenie VPN zmieniło widoczny z internetu adres IP. Wraz z rozwojem projektu wskaźnik rozrósł się o lokalny monitor zasobów (CPU, RAM oraz Swap), podgląd dysków z bezpiecznym podglądem czyszczenia, zarządzanie wybranymi usługami `systemd`, obsługę autostartu z kopiami zapasowymi oraz niezależny wskaźnik zapory sieciowej UFW.
 
-https://github.com/user-attachments/assets/4b6614f8-4e9b-47c6-ac01-5249425c9c7b
+<table>
+  <tr>
+    <td width="50%">
+      <video src="https://github.com/user-attachments/assets/4b6614f8-4e9b-47c6-ac01-5249425c9c7b" width="100%" controls></video>
+    </td>
+    <td width="50%">
+      <video src="https://github.com/user-attachments/assets/20c962ab-f66e-47f0-8bfc-7033473574ea" width="100%" controls></video>
+    </td>
+  </tr>
+</table>
 
 ## Funkcje
 
