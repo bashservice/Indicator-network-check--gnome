@@ -4,7 +4,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 
-from gi.repository import Gtk, AyatanaAppIndicator3, GLib
+from gi.repository import Gtk, Gdk, AyatanaAppIndicator3, GLib
 
 import configparser
 import datetime
@@ -398,6 +398,7 @@ state = {
     "swap_percent": 0.0,
     "ufw_enabled": False,
     "ufw_profile": "Dom",
+    "dns_profile": "VPN",
     "last_net_id": None,
     "notified_net_id": None,
     "quota_alarm": False,
@@ -419,10 +420,22 @@ firewall_profile_item = None
 ufw_ind_status_item = None
 ufw_ind_profile_item = None
 
-# Wiersze raportu UFW osadzone bezpośrednio w menu (jak w Monitor CPU / RAM)
-MAX_FW_REPORT_ROWS = 14
-ufw_report_summary_items = []
-ufw_report_rows = []
+# Sekcje raportu UFW osadzone bezpośrednio w menu:
+# - Ostatnie 5 zablokowanych połączeń + link do pełnego logu blokad
+# - Top 5 aktywnych połączeń (OK) najbardziej obciążających łącze + link do pełnej listy
+MAX_FW_BLOCK_ROWS = 5
+MAX_FW_OK_ROWS = 5
+UFW_BLOCK_LOG_VIEW = CONFIG_DIR / "ufw_blocked_report.log"
+UFW_OK_LOG_VIEW = CONFIG_DIR / "ufw_active_connections.log"
+
+ufw_block_summary_items = []
+ufw_block_rows = []
+ufw_ok_summary_items = []
+ufw_ok_rows = []
+_fw_report_busy = False
+_fw_last_blocked_all = []
+_fw_last_ok_all = []
+_fw_last_total_events = 0
 
 
 def _read_boot_id():
@@ -449,6 +462,26 @@ def load_config():
             prof = data.get("ufw_profile")
             if isinstance(prof, str) and prof in DEFAULT_UFW_PROFILES:
                 state["ufw_profile"] = prof
+            custom_dns = data.get("custom_dns_profiles")
+            if isinstance(custom_dns, dict):
+                for cname, cdef in custom_dns.items():
+                    if isinstance(cname, str) and cname.strip() and isinstance(cdef, dict):
+                        srvs = cdef.get("servers")
+                        if isinstance(srvs, list):
+                            clean_srvs = [str(s).strip() for s in srvs if str(s).strip()]
+                        else:
+                            clean_srvs = []
+                        is_rev = bool(cdef.get("revert", False))
+                        if is_rev or clean_srvs:
+                            DNS_PROFILES[cname.strip()] = {
+                                "label": str(cdef.get("label") or cname.strip()),
+                                "servers": clean_srvs,
+                                "revert": is_rev,
+                                "custom": True,
+                            }
+            dprof = data.get("dns_profile")
+            if isinstance(dprof, str) and dprof in DNS_PROFILES:
+                state["dns_profile"] = dprof
             saved_profiles = data.get("ufw_profiles")
             if isinstance(saved_profiles, dict):
                 for pname, pdef in DEFAULT_UFW_PROFILES.items():
@@ -618,11 +651,22 @@ def append_net_usage_log(event="sample"):
 
 
 def save_config():
+    custom_dns_payload = {
+        k: {
+            "label": v.get("label", k),
+            "servers": list(v.get("servers", [])),
+            "revert": bool(v.get("revert", False)),
+        }
+        for k, v in DNS_PROFILES.items()
+        if v.get("custom")
+    }
     payload = {
         "monitored_services": MONITORED_SERVICES,
         "check_interval_seconds": CHECK_INTERVAL_SECONDS,
         "country_flags": COUNTRY_FLAGS_MAP,
         "ufw_profile": state.get("ufw_profile", "Dom"),
+        "dns_profile": state.get("dns_profile", "VPN"),
+        "custom_dns_profiles": custom_dns_payload,
         "ufw_profiles": UFW_PROFILES,
         "known_networks": KNOWN_NETWORKS,
         "net_quota": NET_QUOTA,
@@ -963,141 +1007,438 @@ def _port_service_label(port_str, proto):
         return ""
 
 
-def collect_firewall_report_data():
-    raw_parts = []
-    for log_path in ("/var/log/ufw.log", "/var/log/syslog"):
+_prev_conn_bytes = {}
+_prev_conn_sample_ts = 0.0
+_host_cache = {}
+_host_lookup_inflight = set()
+_host_cache_lock = threading.Lock()
+
+KNOWN_HOST_LABELS = {
+    "8.8.8.8": "dns.google",
+    "8.8.4.4": "dns.google",
+    "2001:4860:4860::8888": "dns.google",
+    "2001:4860:4860::8844": "dns.google",
+    "1.1.1.1": "one.one.one.one (CF)",
+    "1.0.0.1": "one.one.one.one (CF)",
+    "2606:4700:4700::1111": "one.one.one.one (CF)",
+    "2606:4700:4700::1001": "one.one.one.one (CF)",
+    "9.9.9.9": "dns.quad9",
+    "149.112.112.112": "dns.quad9",
+    "149.112.112.11": "dns.quad9",
+    "2620:fe::fe": "dns.quad9",
+    "2620:fe::9": "dns.quad9",
+    "185.199.109.215": "github.com",
+    "140.82.112.25": "github.com",
+    "151.101.193.91": "fastly-cdn",
+    "151.101.65.91": "fastly-cdn",
+    "34.149.226.178": "google-cloud",
+    "34.107.243.93": "google-cloud",
+}
+
+
+def _normalize_ip_str(ip_str):
+    if not ip_str:
+        return ""
+    s = ip_str.strip().strip("[]")
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return s
+
+
+def _lookup_ptr_worker(norm_ip):
+    resolved = ""
+    try:
+        host, _, _ = socket.gethostbyaddr(norm_ip)
+        if host:
+            resolved = host.strip(".")
+    except Exception:
+        resolved = ""
+    with _host_cache_lock:
+        _host_cache[norm_ip] = resolved
+        _host_lookup_inflight.discard(norm_ip)
+
+
+def _resolve_server_label(raw_ip, include_ip_in_parens=True):
+    """Zwraca czytelną nazwę serwera/DNS/LAN dla podanego IP (z cachem PTR w tle)."""
+    norm_ip = _normalize_ip_str(raw_ip)
+    if not norm_ip or norm_ip == "-":
+        return "-"
+
+    try:
+        ip_obj = ipaddress.ip_address(norm_ip)
+        if ip_obj.is_link_local:
+            return f"LAN-linklocal ({norm_ip})" if include_ip_in_parens else "LAN-linklocal"
+        if ip_obj.is_multicast:
+            return f"LAN-multicast ({norm_ip})" if include_ip_in_parens else "LAN-multicast"
+        if ip_obj.is_private:
+            return f"LAN ({norm_ip})" if include_ip_in_parens else "LAN"
+    except ValueError:
+        pass
+
+    if norm_ip in KNOWN_HOST_LABELS:
+        kname = KNOWN_HOST_LABELS[norm_ip]
+        return f"{kname} ({norm_ip})" if include_ip_in_parens else kname
+
+    # Sprawdź wariant pełnego/skróconego IPv6 w KNOWN_HOST_LABELS
+    for k_ip, k_name in KNOWN_HOST_LABELS.items():
+        if _normalize_ip_str(k_ip) == norm_ip:
+            return f"{k_name} ({norm_ip})" if include_ip_in_parens else k_name
+
+    with _host_cache_lock:
+        cached = _host_cache.get(norm_ip)
+        if cached is not None:
+            if cached:
+                return f"{cached} ({norm_ip})" if include_ip_in_parens else cached
+            return norm_ip
+        if norm_ip not in _host_lookup_inflight:
+            _host_lookup_inflight.add(norm_ip)
+            threading.Thread(target=_lookup_ptr_worker, args=(norm_ip,), daemon=True).start()
+
+    return norm_ip
+
+
+def _parse_ss_traffic_bytes(ext_line):
+    """Wyciąga łączną liczbę bajtów (bytes_sent + bytes_received / bytes_acked) z ss -tinup."""
+    total_b = 0
+    for m in re.finditer(r"\b(?:bytes_sent|bytes_received|bytes_acked):(\d+)", ext_line or ""):
         try:
-            p = Path(log_path)
-            if p.exists() and os.access(p, os.R_OK):
-                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            total_b += int(m.group(1))
+        except ValueError:
+            pass
+    return total_b
+
+
+def _extract_proc_names(text_blob):
+    names = []
+    for m in re.finditer(r'"([^"]+)"', text_blob or ""):
+        n = m.group(1).strip()
+        if n and n not in names:
+            names.append(n)
+    return names
+
+
+def _collect_firewall_report_worker():
+    global _fw_report_busy, _fw_last_blocked_all, _fw_last_ok_all, _fw_last_total_events
+    global _prev_conn_bytes, _prev_conn_sample_ts
+    try:
+        now_ts = datetime.datetime.now().timestamp()
+        dt = max(0.5, now_ts - _prev_conn_sample_ts) if _prev_conn_sample_ts > 0 else 2.0
+
+        # 1. Logi UFW BLOCK (najnowsze na końcu pliku -> odwracamy)
+        ordered_logs = []
+        seen_log_lines = set()
+
+        for log_path in ("/var/log/ufw.log", "/var/log/syslog"):
+            try:
+                p = Path(log_path)
+                if p.exists() and os.access(p, os.R_OK):
+                    for line in p.read_text(encoding="utf-8", errors="replace").splitlines()[-1500:]:
+                        if "UFW BLOCK" in line:
+                            s = line.strip()
+                            if s not in seen_log_lines:
+                                seen_log_lines.add(s)
+                                ordered_logs.append(s)
+            except OSError:
+                continue
+
+        if shutil.which("journalctl"):
+            j_code, j_out = run_command(["journalctl", "-k", "--no-pager", "-n", "600"], timeout=5)
+            if j_code == 0 and j_out:
+                for line in j_out.splitlines():
                     if "UFW BLOCK" in line:
-                        raw_parts.append(line.strip())
-        except OSError:
-            continue
+                        s = line.strip()
+                        if s not in seen_log_lines:
+                            seen_log_lines.add(s)
+                            ordered_logs.append(s)
 
-    if shutil.which("journalctl"):
-        j_code, j_out = run_command(["journalctl", "-k", "--no-pager", "-n", "400"], timeout=5)
-        if j_code == 0 and j_out:
-            for line in j_out.splitlines():
-                if "UFW BLOCK" in line:
-                    raw_parts.append(line.strip())
+        blocked_agg = {}
+        blocked_ips = set()
 
-    unique_logs = sorted(set(raw_parts))
+        for seq_idx, line in enumerate(ordered_logs):
+            kv = dict(re.findall(r"\b([A-Z]+)=([^\s]+)", line))
+            proto = kv.get("PROTO", "-")
+            dpt = kv.get("DPT", "-")
+            spt = kv.get("SPT", "-")
+            src_ip = _normalize_ip_str(kv.get("SRC", "-"))
+            if src_ip and src_ip != "-":
+                blocked_ips.add(src_ip)
 
-    blocked_counts = Counter()
-    blocked_ips = set()
-    blocked_ports = set()
+            if dpt.isdigit() and int(dpt) >= 32768 and spt.isdigit() and int(spt) in KNOWN_PORTS:
+                port_col = f"{dpt}<-{KNOWN_PORTS[int(spt)]}"
+            else:
+                port_col = dpt + _port_service_label(dpt, proto)
 
-    for line in unique_logs:
-        kv = dict(re.findall(r"\b([A-Z]+)=([^\s]+)", line))
-        proto = kv.get("PROTO", "-")
-        dpt = kv.get("DPT", "-")
-        spt = kv.get("SPT", "-")
-        src = kv.get("SRC", "-")
-        if src != "-":
-            blocked_ips.add(src)
-        if dpt != "-":
-            blocked_ports.add(dpt)
-        blocked_counts[(proto, dpt, spt, src)] += 1
+            if src_ip not in blocked_agg:
+                blocked_agg[src_ip] = {
+                    "count": 0,
+                    "seq": seq_idx,
+                    "line": line,
+                    "protos": [],
+                    "ports": [],
+                }
+            entry = blocked_agg[src_ip]
+            entry["count"] += 1
+            entry["seq"] = seq_idx
+            entry["line"] = line
+            if proto != "-" and proto not in entry["protos"]:
+                entry["protos"].append(proto)
+            if port_col != "-" and port_col not in entry["ports"]:
+                entry["ports"].append(port_col)
 
-    _, ss_out = run_command(["ss", "-tunap"], timeout=6)
-    rows = []
-    seen_rows = set()
+        # 2. Aktywne połączenia TCP i UDP (Chrome używa zarówno TCP 443 jak i UDP 443 QUIC!)
+        _, ss_out = run_command(["ss", "-tunap", "-i"], timeout=6)
+        ok_agg = {}
+        cur_conn_bytes = {}
+        raw_lines = (ss_out or "").splitlines()
+        i = 0
+        while i < len(raw_lines):
+            sl = raw_lines[i]
+            ext_info = ""
+            if i + 1 < len(raw_lines) and raw_lines[i + 1].startswith((" ", "\t")):
+                ext_info = raw_lines[i + 1]
+                i += 2
+            else:
+                i += 1
 
-    for sl in (ss_out or "").splitlines():
-        parts = sl.split()
-        if len(parts) < 5:
-            continue
-        proto = parts[0].upper()
-        if proto not in ("TCP", "UDP"):
-            continue
+            parts = sl.split()
+            if len(parts) < 5:
+                continue
+            proto = parts[0].upper()
+            if proto not in ("TCP", "UDP"):
+                continue
 
-        local_addr = parts[3]
-        peer_addr = parts[4]
-        m_loc = re.match(r"^(?:\[([^\]]+)\]|([^:%]+)(?:%[^:]+)?):([0-9]+)$", local_addr)
-        m_rem = re.match(r"^(?:\[([^\]]+)\]|([^:%]+)(?:%[^:]+)?):([0-9]+|\*)$", peer_addr)
+            state_col = parts[1].upper() if len(parts) >= 6 else ""
+            if state_col in ("LISTEN", "UNCONN"):
+                continue
 
-        lport = m_loc.group(3) if m_loc else "-"
-        rip = (m_rem.group(1) or m_rem.group(2)) if m_rem else peer_addr
-        rport = m_rem.group(3) if m_rem else "-"
+            if len(parts) >= 6 and ":" in parts[4] and ":" in parts[5]:
+                local_addr = parts[4]
+                peer_addr = parts[5]
+            else:
+                local_addr = parts[3]
+                peer_addr = parts[4]
 
-        procs = sorted(set(re.findall(r'"([^"]+)"', sl)))
-        prog_str = ", ".join(procs) if procs else "-"
+            m_loc = re.match(r"^(?:\[([^\]]+)\]|([^:%]+)(?:%[^:]+)?):([0-9]+)$", local_addr)
+            m_rem = re.match(r"^(?:\[([^\]]+)\]|([^:%]+)(?:%[^:]+)?):([0-9]+|\*)$", peer_addr)
 
-        is_blocked = (rip in blocked_ips) or (lport in blocked_ports) or (rport in blocked_ports)
-        cnt = blocked_counts.get((proto, lport, rport, rip), 0)
-        if is_blocked and cnt == 0:
-            for (_, b_dpt, _, b_src), b_cnt in blocked_counts.items():
-                if b_src == rip or b_dpt == lport:
-                    cnt += b_cnt
+            lport = m_loc.group(3) if m_loc else "-"
+            rip_raw = (m_rem.group(1) or m_rem.group(2)) if m_rem else peer_addr
+            rip = _normalize_ip_str(rip_raw)
+            rport = m_rem.group(3) if m_rem else "-"
 
-        port_col = (lport + _port_service_label(lport, proto)) if lport != "-" else "-"
-        if rport.isdigit() and int(rport) in KNOWN_PORTS and lport != rport and lport != "-":
-            port_col = f"{lport} ->{KNOWN_PORTS[int(rport)]}"
+            if rip in ("*", "0.0.0.0", "::", "127.0.0.1", "::1", "-"):
+                continue
 
-        status_str = f"BLOCK ({cnt}x)" if is_blocked else "OK"
-        row_key = (prog_str, status_str, proto, port_col, rip)
-        if row_key not in seen_rows:
-            seen_rows.add(row_key)
-            rows.append({
-                "blocked": is_blocked,
-                "program": prog_str,
-                "status": status_str,
-                "proto": proto,
-                "port": port_col,
-                "addr": rip,
-            })
+            if rip in blocked_ips:
+                continue
 
-    for (b_pr, b_dpt, b_spt, b_src), b_cnt in blocked_counts.most_common():
-        already = any(r["blocked"] and (r["addr"] == b_src or r["port"].startswith(b_dpt + " ")) for r in rows)
-        if not already:
-            port_col = b_dpt + _port_service_label(b_dpt, b_pr)
-            if b_dpt.isdigit() and int(b_dpt) >= 32768 and b_spt.isdigit() and int(b_spt) in KNOWN_PORTS:
-                port_col = f"{b_dpt} <-{KNOWN_PORTS[int(b_spt)]}"
-            rows.append({
-                "blocked": True,
-                "program": "-",
-                "status": f"BLOCK ({b_cnt}x)",
-                "proto": b_pr,
-                "port": port_col,
+            procs = _extract_proc_names(sl + " " + ext_info)
+            prog_str = ", ".join(procs) if procs else "system"
+
+            port_col = (
+                (rport + _port_service_label(rport, proto))
+                if rport not in ("-", "*")
+                else (lport + _port_service_label(lport, proto))
+            )
+            traffic_bytes = _parse_ss_traffic_bytes(ext_info)
+            sock_id = (prog_str, proto, lport, rip, rport)
+            cur_conn_bytes[sock_id] = traffic_bytes
+
+            prev_b = _prev_conn_bytes.get(sock_id, traffic_bytes)
+            delta_b = max(0, traffic_bytes - prev_b)
+
+            if rip not in ok_agg:
+                ok_agg[rip] = {
+                    "programs": [],
+                    "protos": [],
+                    "ports": [],
+                    "program": prog_str,
+                    "proto": proto,
+                    "port": port_col,
+                    "addr": rip,
+                    "bytes": 0,
+                    "delta_bytes": 0,
+                    "rate_bps": 0.0,
+                    "conns": 0,
+                }
+            agg_entry = ok_agg[rip]
+            for p_name in (procs or ["system"]):
+                if p_name not in agg_entry["programs"]:
+                    agg_entry["programs"].append(p_name)
+            if proto not in agg_entry["protos"]:
+                agg_entry["protos"].append(proto)
+            if port_col not in agg_entry["ports"]:
+                agg_entry["ports"].append(port_col)
+
+            agg_entry["program"] = ", ".join(agg_entry["programs"])
+            agg_entry["proto"] = "/".join(agg_entry["protos"])
+            agg_entry["port"] = ", ".join(agg_entry["ports"][:2]) + ("…" if len(agg_entry["ports"]) > 2 else "")
+            agg_entry["bytes"] += traffic_bytes
+            agg_entry["delta_bytes"] += delta_b
+            agg_entry["rate_bps"] += delta_b / dt
+            agg_entry["conns"] += 1
+
+        _prev_conn_bytes = cur_conn_bytes
+        _prev_conn_sample_ts = now_ts
+
+        blocked_list = []
+        for b_src, info in blocked_agg.items():
+            ts_match = re.match(
+                r"^([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})",
+                info["line"],
+            )
+            ts_str = ts_match.group(1) if ts_match else ""
+            proto_str = "/".join(info["protos"]) if info["protos"] else "-"
+            ports_str = ", ".join(info["ports"][:2]) + ("…" if len(info["ports"]) > 2 else "") if info["ports"] else "-"
+            server_name = _resolve_server_label(b_src, include_ip_in_parens=True)
+            blocked_list.append({
+                "seq": info["seq"],
+                "ts": ts_str,
+                "count": info["count"],
+                "proto": proto_str,
+                "port": ports_str,
                 "addr": b_src,
+                "server": server_name,
+                "raw": info["line"],
             })
+        blocked_list.sort(key=lambda x: x["seq"], reverse=True)
 
-    rows.sort(key=lambda r: (0 if r["blocked"] else 1, r["program"] == "-", r["program"], r["addr"], r["port"]))
-    block_rows_count = sum(1 for r in rows if r["blocked"])
-    ok_rows_count = sum(1 for r in rows if not r["blocked"])
-    return rows, len(unique_logs), block_rows_count, ok_rows_count
+        ok_list = []
+        for raw_item in sorted(
+            ok_agg.values(),
+            key=lambda x: (x["rate_bps"], x["bytes"], x["conns"], x["program"]),
+            reverse=True,
+        ):
+            item_copy = dict(raw_item)
+            item_copy["server"] = _resolve_server_label(raw_item["addr"], include_ip_in_parens=False)
+            ok_list.append(item_copy)
+
+        try:
+            UFW_BLOCK_LOG_VIEW.parent.mkdir(parents=True, exist_ok=True)
+            b_lines = [
+                f"=== Pełny raport zablokowanych połączeń UFW (łącznie zdarzeń: {len(ordered_logs)}, unikalnych: {len(blocked_list)}) ==="
+            ]
+            for item in blocked_list:
+                b_lines.append(
+                    f"{item['ts']} | ({item['count']}x) | {item['server']} | {item['proto']} :{item['port']}"
+                )
+            if ordered_logs:
+                b_lines.append("\n=== Ostatnie surowe wpisy UFW BLOCK (najnowsze na górze) ===")
+                for raw_l in reversed(ordered_logs[-100:]):
+                    b_lines.append(raw_l)
+            UFW_BLOCK_LOG_VIEW.write_text("\n".join(b_lines) + "\n", encoding="utf-8")
+
+            o_lines = [f"=== Pełny raport aktywnych połączeń OK (połączeń: {len(ok_list)}) ==="]
+            for item in ok_list:
+                rate_txt = f"{format_bytes(item['rate_bps'])}/s" if item["rate_bps"] >= 1 else "0 B/s"
+                traf_txt = format_bytes(item["bytes"]) if item["bytes"] > 0 else f"{item['conns']} poł."
+                o_lines.append(
+                    f"{item['server']} ({item['addr']}) | {item['program']} | {rate_txt} ({traf_txt}) | {item['proto']} :{item['port']}"
+                )
+            UFW_OK_LOG_VIEW.write_text("\n".join(o_lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+        _fw_last_blocked_all = blocked_list
+        _fw_last_ok_all = ok_list
+        _fw_last_total_events = len(ordered_logs)
+
+        GLib.idle_add(_apply_firewall_report_to_menu)
+    finally:
+        _fw_report_busy = False
 
 
-def refresh_firewall_report_menu():
-    """Aktualizuje osadzone w menu wiersze raportu ruchu (jak w Monitor CPU / RAM), bez otwierania osobnego okna."""
-    if not ufw_report_rows and not ufw_report_summary_items:
-        return
+def _set_menu_item_text(item, text):
+    """Wymusza aktualizację etykiety w libdbusmenu / AyatanaAppIndicator3 nawet przy otwartym menu."""
+    if item.get_label() != text:
+        item.set_label(text)
+    child = item.get_child()
+    if isinstance(child, Gtk.Label) and child.get_text() != text:
+        child.set_text(text)
 
-    rows, total_block_events, block_cnt, ok_cnt = collect_firewall_report_data()
-    summary_dot = "🔴" if total_block_events > 0 else "🟢"
-    summary_text = (
-        f"{summary_dot}  Raport: BLOCK {total_block_events} ({block_cnt})  |  OK {ok_cnt}"
-    )
-    for s_item in ufw_report_summary_items:
-        s_item.set_label(summary_text)
 
-    for row_group in ufw_report_rows:
+def _apply_firewall_report_to_menu():
+    blocked_list = _fw_last_blocked_all
+    ok_list = _fw_last_ok_all
+    total_events = _fw_last_total_events
+
+    now_hms = datetime.datetime.now().strftime("%H:%M:%S")
+    b_dot = "🔴" if total_events > 0 else "🟢"
+    b_summary = f"{b_dot}  Ostatnie 5 blokad ({total_events} zdarzeń) • {now_hms}"
+    for s_item in ufw_block_summary_items:
+        _set_menu_item_text(s_item, b_summary)
+
+    for row_group in ufw_block_rows:
         for idx, item in enumerate(row_group):
-            if idx < len(rows):
-                r = rows[idx]
-                dot = "🔴" if r["blocked"] else "🟢"
-                port_part = f" :{r['port']}" if r["port"] != "-" else ""
-                item.set_label(
-                    f"{dot}  {r['program']}  |  {r['status']}  |  {r['proto']}{port_part}  |  {r['addr']}"
+            if idx < len(blocked_list):
+                r = blocked_list[idx]
+                port_part = f":{r['port']}" if r["port"] != "-" else ""
+                cnt_part = f" ({r['count']}x)" if r.get("count", 1) > 1 else ""
+                # Czerwona kropka 🔴 oznacza blokadę — nie powtarzamy słowa BLOCK w każdym wierszu
+                _set_menu_item_text(
+                    item,
+                    f"🔴  {r['server']}  •  {r['proto']} {port_part}{cnt_part}",
                 )
                 item.show()
             else:
                 if idx == 0:
-                    item.set_label("⚪  Brak aktywnych połączeń i blokad")
+                    _set_menu_item_text(item, "⚪  Brak zablokowanych połączeń")
                     item.show()
                 else:
                     item.hide()
+
+    o_summary = f"🟢  Top 5 połączeń (obciążenie łącza: {len(ok_list)}) • {now_hms}"
+    for s_item in ufw_ok_summary_items:
+        _set_menu_item_text(s_item, o_summary)
+
+    for row_group in ufw_ok_rows:
+        for idx, item in enumerate(row_group):
+            if idx < len(ok_list):
+                r = ok_list[idx]
+                port_part = f":{r['port']}" if r["port"] != "-" else ""
+                if r["rate_bps"] >= 1024:
+                    traf_str = f"{format_bytes(r['rate_bps'])}/s ({format_bytes(r['bytes'])})"
+                elif r["bytes"] > 0:
+                    traf_str = format_bytes(r["bytes"])
+                else:
+                    traf_str = f"{r['conns']} poł."
+                _set_menu_item_text(
+                    item,
+                    f"🟢  {r['server']}  •  {r['program']}  •  {traf_str}  •  {r['proto']} {port_part}",
+                )
+                item.show()
+            else:
+                if idx == 0:
+                    _set_menu_item_text(item, "⚪  Brak aktywnych połączeń zewnętrznych")
+                    item.show()
+                else:
+                    item.hide()
+
+    return False
+
+
+def refresh_firewall_report_menu():
+    """Asynchronicznie odświeża ostatnie 5 blokad i top 5 połączeń obciążających łącze bez blokowania GTK."""
+    global _fw_report_busy
+    if _fw_report_busy:
+        return
+    if not ufw_block_rows and not ufw_ok_rows:
+        return
+    _fw_report_busy = True
+    threading.Thread(target=_collect_firewall_report_worker, daemon=True).start()
+
+
+def open_blocked_ufw_log(_item=None):
+    if not UFW_BLOCK_LOG_VIEW.exists():
+        UFW_BLOCK_LOG_VIEW.write_text("Brak zapisanych logów blokad UFW.\n", encoding="utf-8")
+    run_command(["xdg-open", str(UFW_BLOCK_LOG_VIEW)], timeout=5)
+
+
+def open_active_connections_log(_item=None):
+    if not UFW_OK_LOG_VIEW.exists():
+        UFW_OK_LOG_VIEW.write_text("Brak zapisanych aktywnych połączeń.\n", encoding="utf-8")
+    run_command(["xdg-open", str(UFW_OK_LOG_VIEW)], timeout=5)
 
 
 def open_firewall_manager_dialog(_item=None):
@@ -1378,10 +1719,20 @@ def get_current_network_id():
     return None
 
 
+_initial_network_seen = False
+
+
 def check_new_network_popup():
+    global _initial_network_seen
     net_id = get_current_network_id()
     if not net_id:
         state["last_net_id"] = None
+        _initial_network_seen = True
+        return
+
+    if not _initial_network_seen:
+        state["last_net_id"] = net_id
+        _initial_network_seen = True
         return
 
     if net_id == state.get("last_net_id"):
@@ -1645,76 +1996,379 @@ def flush_swap(_item=None):
         show_message("Pamięć Swap", out or "Nie udało się zwolnić swapu.", Gtk.MessageType.WARNING)
 
 
-def network_diagnostics(_item):
-    lines = ["=== Usługi ==="]
+def _extract_default_gateway():
+    _, out = run_command(["ip", "route"], timeout=5)
+    for line in (out or "").splitlines():
+        m = re.search(r"\bdefault\s+via\s+([0-9.]+|[0-9a-fA-F:]+)", line)
+        if m:
+            return m.group(1).strip()
+    _, out6 = run_command(["ip", "-6", "route"], timeout=5)
+    for line in (out6 or "").splitlines():
+        m = re.search(r"\bdefault\s+via\s+([0-9a-fA-F:]+)", line)
+        if m:
+            return m.group(1).strip()
+    return ""
 
-    for service in ("NetworkManager", "systemd-resolved"):
-        _, output = run_command(["systemctl", "is-active", service])
-        lines.append(f"{service}: {output or 'brak wyniku'}")
 
-    lines.append("\n=== Aktywne połączenia VPN ===")
-    _, active = run_command([
-        "nmcli", "-t", "-f", "TYPE,NAME,DEVICE",
-        "connection", "show", "--active",
-    ])
+def _collect_auto_network_snapshot():
+    snap = {}
 
-    vpn_lines = []
-    vpn_devices = []
+    _, svc_nm = run_command(["systemctl", "is-active", "NetworkManager"], timeout=4)
+    _, svc_res = run_command(["systemctl", "is-active", "systemd-resolved"], timeout=4)
+    snap["nm_active"] = (svc_nm or "").strip()
+    snap["resolved_active"] = (svc_res or "").strip()
 
-    for line in active.splitlines():
+    _, nm_dev = run_command(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"], timeout=5)
+    snap["nm_device_status"] = (nm_dev or "").strip()
+
+    _, ip_br = run_command(["ip", "-br", "address"], timeout=5)
+    snap["ip_br_address"] = (ip_br or "").strip()
+
+    _, rf_out = run_command(["rfkill", "list"], timeout=5)
+    snap["rfkill_list"] = (rf_out or "").strip()
+
+    _, route_out = run_command(["ip", "route"], timeout=5)
+    snap["ip_route"] = (route_out or "").strip()
+    gateway = _extract_default_gateway()
+    snap["gateway"] = gateway
+
+    _, active_conns = run_command(["nmcli", "-t", "-f", "TYPE,NAME,DEVICE", "connection", "show", "--active"], timeout=5)
+    snap["active_connections"] = (active_conns or "").strip()
+
+    has_connected_dev = False
+    has_any_net_dev = False
+    for line in (nm_dev or "").splitlines():
         parts = line.split(":")
-        connection_type = parts[0].lower() if parts else ""
-
-        if connection_type in ("vpn", "wireguard"):
-            vpn_lines.append(line)
-
-            device = parts[-1].strip()
-            if device and device != "--":
-                vpn_devices.append(device)
-
-    lines.append(
-        "\n".join(vpn_lines)
-        if vpn_lines
-        else "Nie wykryto VPN w NetworkManagerze."
-    )
-
-    _, links = run_command(["ip", "-brief", "link"])
-    tunnel_lines = []
-
-    for line in links.splitlines():
-        fields = line.split()
-        if not fields:
+        if len(parts) < 3:
             continue
+        dev_name = parts[0].strip()
+        dev_type = parts[1].strip().lower()
+        dev_state = parts[2].strip().lower()
+        if dev_name == "lo" or dev_type == "loopback":
+            continue
+        if dev_type in ("wifi", "ethernet", "gsm", "cdma", "tun", "wireguard"):
+            has_any_net_dev = True
+            if dev_state.startswith("connected") or "connected" in dev_state:
+                has_connected_dev = True
 
-        device_name = fields[0]
-        looks_like_tunnel = device_name.startswith(("tun", "tap", "wg", "ppp"))
-        listed_as_vpn_device = device_name in vpn_devices
+    snap["has_any_net_dev"] = has_any_net_dev
+    snap["has_connected_dev"] = has_connected_dev
+    snap["has_gateway"] = bool(gateway)
 
-        if looks_like_tunnel or listed_as_vpn_device:
-            tunnel_lines.append(line)
+    rf_low = (rf_out or "").lower()
+    snap["rfkill_soft_blocked"] = "soft blocked: yes" in rf_low
+    snap["rfkill_hard_blocked"] = "hard blocked: yes" in rf_low
 
-    lines.append("\nInterfejsy tunelowe:")
-    lines.append("\n".join(tunnel_lines) if tunnel_lines else "Nie wykryto.")
+    if gateway:
+        gw_code, gw_out = run_command(["ping", "-c", "2", "-W", "2", gateway], timeout=6)
+        snap["gw_ping_ok"] = (gw_code == 0)
+        snap["gw_ping_detail"] = gw_out or ("odpowiada" if gw_code == 0 else "brak odpowiedzi")
+    else:
+        snap["gw_ping_ok"] = False
+        snap["gw_ping_detail"] = "brak adresu bramy (default via)"
 
-    _, route = run_command(["ip", "route", "get", "1.1.1.1"])
-    lines.append(f"\nTrasa do 1.1.1.1: {route or 'brak wyniku'}")
+    inet_code, inet_out = run_command(["ping", "-c", "2", "-W", "2", "1.1.1.1"], timeout=6)
+    snap["inet_ping_ok"] = (inet_code == 0)
+    snap["inet_ping_detail"] = inet_out or ("odpowiada" if inet_code == 0 else "brak odpowiedzi")
 
-    ping_code, _ = run_command(["ping", "-c", "1", "-W", "2", "1.1.1.1"])
-    lines.append(
-        "Ping 1.1.1.1: "
-        + (
-            "odpowiada"
-            if ping_code == 0
-            else "brak odpowiedzi; ping może być blokowany"
+    dns_code, dns_out = run_command(["getent", "hosts", "ubuntu.com"], timeout=6)
+    if dns_code != 0:
+        res_code, res_out = run_command(["resolvectl", "query", "ubuntu.com"], timeout=6)
+        snap["dns_ok"] = (res_code == 0)
+        snap["dns_detail"] = res_out or dns_out or "błąd rozwiązywania nazw"
+    else:
+        snap["dns_ok"] = True
+        snap["dns_detail"] = dns_out or "działa"
+
+    return snap
+
+
+def _build_full_raw_report(snap, answers):
+    nl = chr(10)
+    lines = [
+        "=== PEŁNY RAPORT DIAGNOSTYCZNY SIECI ===",
+        f"Data: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        "--- Wyniki automatyczne (CLI) ---",
+        f"NetworkManager: {snap.get('nm_active') or 'brak'}",
+        f"systemd-resolved: {snap.get('resolved_active') or 'brak'}",
+        "Aktywne połączenia nmcli:" + nl + (snap.get("active_connections") or "(brak)"),
+        "Urządzenia sieciowe (nmcli device status):" + nl + (snap.get("nm_device_status") or "(brak)"),
+        "Adresy i interfejsy (ip -br address):" + nl + (snap.get("ip_br_address") or "(brak)"),
+        "Blokady rfkill:" + nl + (snap.get("rfkill_list") or "(brak)"),
+        "Tablica trasowania (ip route):" + nl + (snap.get("ip_route") or "(brak)"),
+        f"Brama domyślna: {snap.get('gateway') or 'brak'}",
+        f"Ping do bramy: {'OK' if snap.get('gw_ping_ok') else 'BŁĄD'} ({snap.get('gw_ping_detail')})",
+        f"Ping do 1.1.1.1: {'OK' if snap.get('inet_ping_ok') else 'BŁĄD'} ({snap.get('inet_ping_detail')})",
+        f"Test DNS (ubuntu.com): {'OK' if snap.get('dns_ok') else 'BŁĄD'} ({snap.get('dns_detail')})",
+    ]
+    if answers:
+        lines.append("")
+        lines.append("--- Odpowiedzi i potwierdzenia użytkownika ---")
+        for q_label, a_val in answers:
+            lines.append(f"• {q_label}: {a_val}")
+    return nl.join(lines)
+
+
+def _compute_diagnosis_summary(snap, answers):
+    ans_map = {k: v for k, v in answers}
+    findings = []
+    recommendations = []
+
+    if snap.get("nm_active") != "active":
+        findings.append("Usługa NetworkManager nie jest w stanie active.")
+        recommendations.append("Zrestartuj usługę NetworkManager z menu Sieć i transfer.")
+
+    if not snap.get("has_any_net_dev"):
+        findings.append("System nie widzi aktywnego interfejsu sieciowego (lub karta jest niedostępna).")
+        if snap.get("rfkill_hard_blocked") or snap.get("rfkill_soft_blocked"):
+            findings.append("Wykryto blokadę w rfkill (soft/hard block).")
+            recommendations.append("Sprawdź przełącznik fizyczny / tryb samolotowy i wykonaj: rfkill unblock wifi.")
+        else:
+            if ans_map.get("restart_hw") == "Nie":
+                findings.append("Problem utrzymuje się bez restartu po zmianach/sterownikach.")
+            recommendations.append("Sprawdź blokadę (rfkill list), sterownik (lshw -C network) oraz czy problem występuje po restarcie.")
+    elif not snap.get("has_connected_dev"):
+        findings.append("Karta sieciowa jest widoczna, ale brak statusu 'connected'.")
+        if ans_map.get("physical_ready") == "Nie":
+            findings.append("Użytkownik wskazał brak włączonego Wi-Fi / wyłączonego trybu samolotowego / wpiętego kabla.")
+            recommendations.append("Włącz Wi-Fi, wyłącz tryb samolotowy lub podepnij kabel i ponów połączenie.")
+        else:
+            recommendations.append("Kliknij 'Połącz ponownie Wi-Fi' lub 'Restartuj NetworkManager' i sprawdź status połączenia.")
+    else:
+        findings.append("Wykryto aktywne połączenie sieciowe (ścieżka fizyczna/NM skrócona).")
+        if not snap.get("has_gateway"):
+            findings.append("Brak domyślnej trasy (default via) do routera/bramy.")
+            recommendations.append("Sprawdź dzierżawę DHCP, ustawienia IPv4 lub połącz się ponownie z siecią.")
+        elif not snap.get("gw_ping_ok"):
+            findings.append(f"Brama ({snap.get('gateway')}) nie odpowiada na ping.")
+            if ans_map.get("other_device_ok") == "Nie":
+                findings.append("Inne urządzenia również nie mają działającego połączenia/routera.")
+                recommendations.append("Sprawdź zasilanie/działanie routera, kabel oraz łączność z routerem.")
+            else:
+                recommendations.append("Sprawdź łączność z właściwą siecią Wi-Fi/kablem oraz ustawienia routera (uwaga: ICMP może być filtrowane).")
+        elif not snap.get("inet_ping_ok"):
+            findings.append(f"Brama ({snap.get('gateway')}) odpowiada, ale 1.1.1.1 nie odpowiada.")
+            recommendations.append("Problem może dotyczyć routera, zapory/VPN lub dostawcy internetu (sprawdź też otwieranie stron w przeglądarce).")
+        elif not snap.get("dns_ok"):
+            findings.append("Łączność IP do 1.1.1.1 działa, ale zawodzi rozwiązywanie nazw DNS (ubuntu.com).")
+            recommendations.append("Sprawdź 'Profile DNS' (np. Quad9 / Cloudflare) lub ustawienia DNS w IPv4 i status systemd-resolved.")
+        else:
+            findings.append("Brama, łączność z 1.1.1.1 oraz DNS działają poprawnie.")
+            recommendations.append("Jeśli konkretna strona lub usługa nie działa, sprawdź jej status, VPN lub ustawienia przeglądarki/aplikacji.")
+
+    if not findings:
+        findings.append("Brak jednoznacznych błędów na podstawowych testach CLI.")
+
+    return findings, recommendations
+
+
+def network_diagnostics(_item=None):
+    GLib.idle_add(_open_network_diagnostics_wizard)
+    return True
+
+
+def _open_network_diagnostics_wizard():
+    nl = chr(10)
+    snap = _collect_auto_network_snapshot()
+    answers = []
+    steps = []
+
+    if not snap.get("has_any_net_dev"):
+        if snap.get("rfkill_soft_blocked") or snap.get("rfkill_hard_blocked"):
+            steps.append({
+                "key": "rfkill_check",
+                "title": "Krok 1/1 — Blokada karty sieciowej (rfkill)",
+                "summary": (
+                    "CLI wykryło blokadę w rfkill." + nl
+                    + f"Soft block: {'TAK' if snap.get('rfkill_soft_blocked') else 'NIE'} | "
+                    f"Hard block: {'TAK' if snap.get('rfkill_hard_blocked') else 'NIE'}"
+                ),
+                "question": "Czy po wyłączeniu trybu samolotowego / sprawdzeniu przełącznika chcesz przejść do podsumowania i zaleceń?",
+                "yes_label": "Tak, pokaż wnioski",
+                "no_label": "Nie, pokaż wnioski",
+            })
+        else:
+            steps.append({
+                "key": "restart_hw",
+                "title": "Krok 1/1 — Karta sieciowa niewidoczna",
+                "summary": (
+                    "CLI nie widzi aktywnego interfejsu Wi-Fi/Ethernet." + nl
+                    + "nmcli device status:" + nl + (snap.get("nm_device_status") or "(brak)")
+                ),
+                "question": "Czy komputer był już restartowany po wystąpieniu problemu lub zmianie sterownika?",
+                "yes_label": "Tak",
+                "no_label": "Nie",
+            })
+    elif not snap.get("has_connected_dev"):
+        steps.append({
+            "key": "physical_ready",
+            "title": "Krok 1/1 — Brak aktywnego połączenia ('connected')",
+            "summary": (
+                "Karta sieciowa jest widoczna w systemie, ale nie ma aktywnego połączenia." + nl
+                + "nmcli device status:" + nl + (snap.get("nm_device_status") or "(brak)")
+            ),
+            "question": "Czy Wi-Fi jest włączone / tryb samolotowy wyłączony oraz kabel sieciowy (jeśli używasz) wpięty?",
+            "yes_label": "Tak",
+            "no_label": "Nie",
+        })
+    else:
+        if snap.get("has_gateway") and not snap.get("gw_ping_ok"):
+            steps.append({
+                "key": "other_device_ok",
+                "title": "Krok 1/1 — Brak odpowiedzi od bramy/routera",
+                "summary": (
+                    f"Połączenie jest aktywne, trasa prowadzi przez bramę {snap.get('gateway')}, "
+                    "ale ping do bramy nie odpowiedział."
+                ),
+                "question": "Czy na innym urządzeniu w tej samej sieci internet lub router działa poprawnie?",
+                "yes_label": "Tak",
+                "no_label": "Nie",
+            })
+
+    dialog = Gtk.Dialog(
+        title="Kreator diagnostyki sieci",
+        transient_for=None,
+        modal=True,
+    )
+    dialog.add_button("Zamknij", Gtk.ResponseType.CLOSE)
+    dialog.set_default_size(640, 440)
+
+    content = dialog.get_content_area()
+    content.set_spacing(10)
+    content.set_margin_top(12)
+    content.set_margin_bottom(12)
+    content.set_margin_start(12)
+    content.set_margin_end(12)
+
+    lbl_step = Gtk.Label(label="", xalign=0)
+    content.pack_start(lbl_step, False, False, 0)
+
+    lbl_info = Gtk.Label(label="", xalign=0)
+    lbl_info.set_line_wrap(True)
+    lbl_info.set_selectable(True)
+    content.pack_start(lbl_info, False, False, 0)
+
+    lbl_question = Gtk.Label(label="", xalign=0)
+    lbl_question.set_line_wrap(True)
+    content.pack_start(lbl_question, False, False, 0)
+
+    txt_view = Gtk.TextView()
+    txt_view.set_editable(False)
+    txt_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    buf = txt_view.get_buffer()
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_vexpand(True)
+    scroller.add(txt_view)
+    content.pack_start(scroller, True, True, 0)
+
+    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_yes = Gtk.Button(label="Tak")
+    btn_no = Gtk.Button(label="Nie")
+    btn_quick_fix = Gtk.Button(label="Połącz ponownie Wi-Fi")
+    btn_copy = Gtk.Button(label="Kopiuj raport")
+    btn_box.pack_start(btn_yes, False, False, 0)
+    btn_box.pack_start(btn_no, False, False, 0)
+    btn_box.pack_start(btn_quick_fix, False, False, 0)
+    btn_box.pack_end(btn_copy, False, False, 0)
+    content.pack_start(btn_box, False, False, 0)
+
+    step_idx = {"i": 0}
+
+    def render_report():
+        lbl_step.set_markup("<b>Raport diagnostyczny — wnioski i zalecenia</b>")
+        if snap.get("has_connected_dev") and not steps:
+            lbl_info.set_text("Ścieżka skrócona: wykryto aktywne połączenie — pominięto pytania o Wi-Fi i kabel.")
+        else:
+            lbl_info.set_text("Zebrano wyniki automatyczne CLI oraz odpowiedzi z kreatora.")
+        lbl_question.set_text("")
+        btn_yes.hide()
+        btn_no.hide()
+        btn_quick_fix.hide()
+        btn_copy.show()
+
+        findings, recs = _compute_diagnosis_summary(snap, answers)
+        report_parts = [
+            "WNIOSKI:",
+            *[f"• {f}" for f in findings],
+            "",
+            "CO ZROBIĆ DALEJ:",
+            *[f"• {r}" for r in recs],
+            "",
+            _build_full_raw_report(snap, answers),
+        ]
+        buf.set_text(nl.join(report_parts))
+
+    def render_step():
+        idx = step_idx["i"]
+        if idx >= len(steps):
+            render_report()
+            return
+        st = steps[idx]
+        lbl_step.set_markup(f"<b>{st['title']}</b>")
+        lbl_info.set_text(st["summary"])
+        lbl_question.set_markup(f"<b>Pytanie:</b> {st['question']}")
+        btn_yes.set_label(st["yes_label"])
+        btn_no.set_label(st["no_label"])
+        btn_yes.show()
+        btn_no.show()
+        btn_copy.hide()
+        if st["key"] == "physical_ready":
+            btn_quick_fix.show()
+        else:
+            btn_quick_fix.hide()
+        buf.set_text(
+            "Bieżący stan interfejsów i tras:" + nl
+            + f"• Brama domyślna: {snap.get('gateway') or 'brak'}" + nl
+            + f"• Ping brama: {'OK' if snap.get('gw_ping_ok') else 'brak'}" + nl
+            + f"• Ping 1.1.1.1: {'OK' if snap.get('inet_ping_ok') else 'brak'}" + nl
+            + f"• DNS (ubuntu.com): {'OK' if snap.get('dns_ok') else 'brak'}"
         )
-    )
 
-    dns_code, _ = run_command(["getent", "ahosts", "example.com"])
-    lines.append(
-        "DNS example.com: " + ("działa" if dns_code == 0 else "nie działa")
-    )
+    def on_answer(val):
+        idx = step_idx["i"]
+        if idx < len(steps):
+            answers.append((steps[idx]["key"], val))
+        step_idx["i"] += 1
+        render_step()
 
-    show_message("Diagnostyka sieci", "\n".join(lines))
+    def on_quick_wifi(_b):
+        reconnect_wifi(None)
+        refreshed = _collect_auto_network_snapshot()
+        snap.update(refreshed)
+        if snap.get("has_connected_dev"):
+            answers.append(("physical_ready", "Połączono ponownie po akcji Wi-Fi"))
+            step_idx["i"] = len(steps)
+            render_step()
+        else:
+            lbl_info.set_text(
+                "Ponowne połączenie Wi-Fi nie przyniosło jeszcze statusu 'connected'." + nl
+                + "nmcli device status:" + nl + (snap.get("nm_device_status") or "(brak)")
+            )
+
+    def on_copy_report(_b):
+        start_it, end_it = buf.get_bounds()
+        full_txt = buf.get_text(start_it, end_it, True)
+        for sel in (Gdk.SELECTION_CLIPBOARD, Gdk.SELECTION_PRIMARY):
+            cb = Gtk.Clipboard.get(sel)
+            if cb:
+                cb.set_text(full_txt, -1)
+
+    btn_yes.connect("clicked", lambda _b: on_answer("Tak"))
+    btn_no.connect("clicked", lambda _b: on_answer("Nie"))
+    btn_quick_fix.connect("clicked", on_quick_wifi)
+    btn_copy.connect("clicked", on_copy_report)
+
+    dialog.show_all()
+    if not steps:
+        render_report()
+    else:
+        render_step()
+    dialog.run()
+    dialog.destroy()
+    return False
+
 
 
 def reconnect_wifi(_item):
@@ -2312,13 +2966,9 @@ def refresh_disks_menu():
     for child in disk_menu.get_children():
         disk_menu.remove(child)
 
-    cleanup_item = Gtk.MenuItem(label="🧹  Czyszczenie dysku")
-    cleanup_sub = Gtk.Menu()
-    scan_item = Gtk.MenuItem(label="🔍  Skanuj (podgląd)")
+    scan_item = Gtk.MenuItem(label="🧹  Skanuj czyszczenie (podgląd)")
     scan_item.connect("activate", scan_cleanup_dialog)
-    cleanup_sub.append(scan_item)
-    cleanup_item.set_submenu(cleanup_sub)
-    disk_menu.append(cleanup_item)
+    disk_menu.append(scan_item)
     disk_menu.append(Gtk.SeparatorMenuItem())
 
     entries = sysmon.disk_partitions()
@@ -2569,20 +3219,42 @@ def build_process_row(key):
 
 
 def append_inline_firewall_report(target_menu):
-    """Wstawia sekcję Raportu ruchu bezpośrednio do menu (jak w Monitor CPU / RAM)."""
+    """Wstawia sekcję ostatnich 5 blokad + link do logu oraz top 5 połączeń obciążających łącze + link."""
     target_menu.append(Gtk.SeparatorMenuItem())
 
-    summary_item = Gtk.MenuItem(label="⚪  Raport: zbieranie danych…")
-    summary_item.set_sensitive(False)
-    target_menu.append(summary_item)
-    ufw_report_summary_items.append(summary_item)
+    b_summary_item = Gtk.MenuItem(label="⚪  Ostatnie 5 blokad: zbieranie danych…")
+    b_summary_item.set_sensitive(False)
+    target_menu.append(b_summary_item)
+    ufw_block_summary_items.append(b_summary_item)
 
-    row_group = []
-    for _ in range(MAX_FW_REPORT_ROWS):
+    b_group = []
+    for _ in range(MAX_FW_BLOCK_ROWS):
         r_item = Gtk.MenuItem(label="⚪  …")
         target_menu.append(r_item)
-        row_group.append(r_item)
-    ufw_report_rows.append(row_group)
+        b_group.append(r_item)
+    ufw_block_rows.append(b_group)
+
+    link_block_item = Gtk.MenuItem(label="📄  Otwórz pełny log zablokowanych…")
+    link_block_item.connect("activate", open_blocked_ufw_log)
+    target_menu.append(link_block_item)
+
+    target_menu.append(Gtk.SeparatorMenuItem())
+
+    o_summary_item = Gtk.MenuItem(label="⚪  Top 5 połączeń (obciążenie łącza): zbieranie danych…")
+    o_summary_item.set_sensitive(False)
+    target_menu.append(o_summary_item)
+    ufw_ok_summary_items.append(o_summary_item)
+
+    o_group = []
+    for _ in range(MAX_FW_OK_ROWS):
+        r_item = Gtk.MenuItem(label="⚪  …")
+        target_menu.append(r_item)
+        o_group.append(r_item)
+    ufw_ok_rows.append(o_group)
+
+    link_ok_item = Gtk.MenuItem(label="📄  Otwórz listę wszystkich aktywnych połączeń…")
+    link_ok_item.connect("activate", open_active_connections_log)
+    target_menu.append(link_ok_item)
 
     target_menu.append(Gtk.SeparatorMenuItem())
 
@@ -3061,11 +3733,433 @@ def on_app_quit(_item=None):
     Gtk.main_quit()
 
 
+DNS_PROFILES = {
+    "Quad9": {
+        "label": "Quad9 (filtr zagrożeń)",
+        "servers": ["9.9.9.9", "149.112.112.112"],
+        "revert": False,
+    },
+    "Cloudflare": {
+        "label": "Cloudflare (szybki)",
+        "servers": ["1.1.1.1", "1.0.0.1"],
+        "revert": False,
+    },
+    "VPN": {
+        "label": "VPN (domyślny tunelu/systemu)",
+        "servers": [],
+        "revert": True,
+    },
+}
+
+dns_status_item = None
+dns_radio_items = {}
+
+
+def _get_dns_target_interfaces():
+    targets = []
+    try:
+        out = Path("/proc/net/dev").read_text(encoding="utf-8", errors="replace")
+        ifaces = []
+        for line in out.splitlines()[2:]:
+            if ":" in line:
+                name = line.split(":", 1)[0].strip()
+                if name and name != "lo":
+                    ifaces.append(name)
+        for prefix in ("proton", "wg", "tun", "ppp"):
+            for iface in ifaces:
+                if iface.startswith(prefix) and iface not in targets:
+                    targets.append(iface)
+        for prefix in ("wl", "en", "eth"):
+            for iface in ifaces:
+                if iface.startswith(prefix) and iface not in targets:
+                    targets.append(iface)
+    except OSError:
+        pass
+    if not targets:
+        targets = ["proton0", "wlo1"]
+    return targets
+
+
+_dns_sync_busy = False
+
+
+def _detect_current_dns_profile_from_system():
+    _, out = run_command(["resolvectl", "status"], timeout=5)
+    if not out:
+        return state.get("dns_profile") or "VPN"
+    for pname, pdef in DNS_PROFILES.items():
+        if pname == "VPN" or pdef.get("revert"):
+            continue
+        srvs = pdef.get("servers") or []
+        if srvs and any(s in out for s in srvs):
+            return pname
+    if "9.9.9.9" in out or "149.112.112.112" in out:
+        return "Quad9" if "Quad9" in DNS_PROFILES else (state.get("dns_profile") or "VPN")
+    if "1.1.1.1" in out or "1.0.0.1" in out:
+        return "Cloudflare" if "Cloudflare" in DNS_PROFILES else (state.get("dns_profile") or "VPN")
+    return state.get("dns_profile") if state.get("dns_profile") in DNS_PROFILES else "VPN"
+
+
+def _apply_dns_ui_state(profile_name):
+    if profile_name not in DNS_PROFILES:
+        profile_name = "VPN"
+    state["dns_profile"] = profile_name
+    pdef = DNS_PROFILES[profile_name]
+    if dns_status_item:
+        if pdef.get("revert"):
+            dns_status_item.set_label(f"🌐  Profil DNS: {profile_name} (auto/tunel)")
+        else:
+            dns_status_item.set_label(f"🌐  Profil DNS: {profile_name} ({', '.join(pdef['servers'])})")
+    for pname, r_item in dns_radio_items.items():
+        should_active = (pname == profile_name)
+        if r_item.get_active() != should_active:
+            r_item.set_active(should_active)
+
+
+def _dns_check_worker():
+    global _dns_sync_busy
+    try:
+        detected = _detect_current_dns_profile_from_system()
+        GLib.idle_add(_apply_dns_ui_state, detected)
+    finally:
+        _dns_sync_busy = False
+
+
+def refresh_dns_menu(_item=None):
+    """Nie wywołuje pkexec; przy ręcznym odświeżeniu sprawdza resolvectl w tle."""
+    global _dns_sync_busy
+    current = state.get("dns_profile") or "VPN"
+    _apply_dns_ui_state(current)
+    if _item is not None and not _dns_sync_busy:
+        _dns_sync_busy = True
+        threading.Thread(target=_dns_check_worker, daemon=True).start()
+
+
+def _apply_dns_worker(profile_name, cmds):
+    global _dns_sync_busy
+    try:
+        pkexec = shutil.which("pkexec")
+        code, output = run_command([pkexec, "sh", "-c", " && ".join(cmds)], timeout=25)
+        if code == 0:
+            state["dns_profile"] = profile_name
+            save_config()
+            GLib.idle_add(_apply_dns_ui_state, profile_name)
+        else:
+            prev = state.get("dns_profile") or "VPN"
+            GLib.idle_add(_apply_dns_ui_state, prev)
+            GLib.idle_add(
+                show_message,
+                "Profile DNS",
+                output or "Nie udało się zmienić profilu DNS albo operację anulowano.",
+                Gtk.MessageType.WARNING,
+            )
+    finally:
+        _dns_sync_busy = False
+
+
+def apply_dns_profile(profile_name, _item=None):
+    global _dns_sync_busy
+    if profile_name not in DNS_PROFILES:
+        return
+    if _item is not None and hasattr(_item, "get_active") and not _item.get_active():
+        return
+    if profile_name == state.get("dns_profile"):
+        return
+    if _dns_sync_busy:
+        return
+
+    resolvectl = shutil.which("resolvectl")
+    pkexec = shutil.which("pkexec")
+    if not pkexec or not resolvectl:
+        show_message("Profile DNS", "Nie znaleziono pkexec lub resolvectl.", Gtk.MessageType.WARNING)
+        return
+
+    pdef = DNS_PROFILES[profile_name]
+    targets = _get_dns_target_interfaces()
+    cmds = []
+    if pdef.get("revert"):
+        for iface in targets:
+            cmds.append(f"{resolvectl} revert {iface} || true")
+    else:
+        srv_str = " ".join(pdef["servers"])
+        for iface in targets:
+            cmds.append(f"{resolvectl} dns {iface} {srv_str} || true")
+
+    _dns_sync_busy = True
+    threading.Thread(target=_apply_dns_worker, args=(profile_name, cmds), daemon=True).start()
+
+
+DNS_PRESET_CATALOG = [
+    {
+        "name": "Public Wi-Fi (Cloudflare Malware)",
+        "label": "Public Wi-Fi — Cloudflare Malware (1.1.1.2, 1.0.0.2)",
+        "servers": ["1.1.1.2", "1.0.0.2"],
+        "desc": "Blokuje znane złośliwe oprogramowanie i phishing na otwartym Wi-Fi.",
+    },
+    {
+        "name": "Public Wi-Fi (Cloudflare Family)",
+        "label": "Public Wi-Fi — Cloudflare Family (1.1.1.3, 1.0.0.3)",
+        "servers": ["1.1.1.3", "1.0.0.3"],
+        "desc": "Dodatkowa ochrona przed malware oraz filtrowanie treści dla dorosłych.",
+    },
+    {
+        "name": "Public Wi-Fi (AdGuard Protection)",
+        "label": "Public Wi-Fi — AdGuard DNS (94.140.14.14, 94.140.15.15)",
+        "servers": ["94.140.14.14", "94.140.15.15"],
+        "desc": "Blokowanie reklam, trackerów, phishingu i niebezpiecznych domen.",
+    },
+    {
+        "name": "Quad9 Secured",
+        "label": "Quad9 Secured (9.9.9.9, 149.112.112.112)",
+        "servers": ["9.9.9.9", "149.112.112.112"],
+        "desc": "Filtrowanie zagrożeń z naciskiem na prywatność.",
+    },
+    {
+        "name": "Mullvad Adblock DNS",
+        "label": "Mullvad Adblock (194.242.2.2, 194.242.2.3)",
+        "servers": ["194.242.2.2", "194.242.2.3"],
+        "desc": "Prywatny resolver blokujący reklamy i moduły śledzące.",
+    },
+]
+
+dns_submenu_container = None
+
+
+def _parse_dns_servers_input(raw_text):
+    tokens = re.split(r"[\s,;]+", (raw_text or "").strip())
+    servers = []
+    for tok in tokens:
+        t = tok.strip()
+        if not t:
+            continue
+        ipaddress.ip_address(t)
+        if t not in servers:
+            servers.append(t)
+    return servers
+
+
+def _populate_dns_submenu(sub):
+    global dns_status_item, dns_radio_items
+    dns_radio_items = {}
+    for child in list(sub.get_children()):
+        sub.remove(child)
+
+    dns_status_item = Gtk.MenuItem(label="🌐  Profil DNS: sprawdzanie…")
+    dns_status_item.set_sensitive(False)
+    sub.append(dns_status_item)
+    sub.append(Gtk.SeparatorMenuItem())
+
+    group = None
+    ordered_names = [k for k in DNS_PROFILES.keys() if k != "VPN"] + (["VPN"] if "VPN" in DNS_PROFILES else [])
+    for pname in ordered_names:
+        pdef = DNS_PROFILES[pname]
+        item_title = pdef.get("label") or pname
+        if pdef.get("servers") and str(pname) not in item_title:
+            item_title = f"{item_title} ({', '.join(pdef['servers'])})"
+        r_item = Gtk.RadioMenuItem.new_with_label(group, item_title)
+        if group is None:
+            group = r_item.get_group()
+        r_item.set_active(state.get("dns_profile") == pname)
+        r_item.connect("activate", lambda w, p=pname: apply_dns_profile(p, w))
+        dns_radio_items[pname] = r_item
+        sub.append(r_item)
+
+    sub.append(Gtk.SeparatorMenuItem())
+
+    btn_manage = Gtk.MenuItem(label="➕  Dodaj / zarządzaj profilami DNS…")
+    btn_manage.connect("activate", open_dns_profiles_dialog)
+    sub.append(btn_manage)
+
+    btn_ref = Gtk.MenuItem(label="Odśwież status DNS")
+    btn_ref.connect("activate", refresh_dns_menu)
+    sub.append(btn_ref)
+
+    refresh_dns_menu()
+    sub.show_all()
+
+
+def rebuild_dns_submenu():
+    if dns_submenu_container is not None:
+        _populate_dns_submenu(dns_submenu_container)
+
+
+def open_dns_profiles_dialog(_item=None):
+    GLib.idle_add(_open_dns_profiles_dialog_impl)
+    return True
+
+
+def _open_dns_profiles_dialog_impl():
+    dialog = Gtk.Dialog(
+        title="Profile DNS — własne profile i katalog",
+        transient_for=None,
+        modal=False,
+    )
+    dialog.set_keep_above(True)
+    dialog.add_button("Zamknij", Gtk.ResponseType.CLOSE)
+    dialog.set_default_size(640, 440)
+
+    content = dialog.get_content_area()
+    content.set_spacing(8)
+    content.set_margin_top(10)
+    content.set_margin_bottom(10)
+    content.set_margin_start(10)
+    content.set_margin_end(10)
+
+    lbl_active = Gtk.Label(label="Zapisane profile DNS:", xalign=0)
+    content.pack_start(lbl_active, False, False, 0)
+
+    store = Gtk.ListStore(str, str, str)
+    tree = Gtk.TreeView(model=store)
+    tree.append_column(Gtk.TreeViewColumn("Profil", Gtk.CellRendererText(), text=0))
+    col_srv = Gtk.TreeViewColumn("Serwery DNS", Gtk.CellRendererText(), text=1)
+    col_srv.set_expand(True)
+    tree.append_column(col_srv)
+    tree.append_column(Gtk.TreeViewColumn("Typ", Gtk.CellRendererText(), text=2))
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_min_content_height(130)
+    scroller.add(tree)
+    content.pack_start(scroller, True, True, 0)
+
+    btn_del = Gtk.Button(label="Usuń zaznaczony własny profil")
+    content.pack_start(btn_del, False, False, 0)
+
+    content.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+    content.pack_start(Gtk.Label(label="Dodaj nowy profil DNS (np. pod Public Wi-Fi):", xalign=0), False, False, 0)
+
+    grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+    ent_name = Gtk.Entry(placeholder_text="np. Public Wi-Fi Super Secure")
+    ent_servers = Gtk.Entry(placeholder_text="np. 9.9.9.9, 94.140.14.14")
+    btn_add = Gtk.Button(label="+ Dodaj profil")
+
+    grid.attach(Gtk.Label(label="Nazwa profilu:", xalign=0), 0, 0, 1, 1)
+    grid.attach(ent_name, 1, 0, 1, 1)
+    grid.attach(Gtk.Label(label="Adresy IP DNS:", xalign=0), 0, 1, 1, 1)
+    grid.attach(ent_servers, 1, 1, 1, 1)
+    grid.attach(btn_add, 1, 2, 1, 1)
+    ent_name.set_hexpand(True)
+    ent_servers.set_hexpand(True)
+    content.pack_start(grid, False, False, 0)
+
+    content.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+    content.pack_start(Gtk.Label(label="Pobierz / dodaj gotowy profil z katalogu:", xalign=0), False, False, 0)
+
+    cat_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    cmb_preset = Gtk.ComboBoxText()
+    for preset in DNS_PRESET_CATALOG:
+        cmb_preset.append_text(preset["label"])
+    cmb_preset.set_active(0)
+    btn_import_preset = Gtk.Button(label="Dodaj do moich profili")
+    cat_box.pack_start(cmb_preset, True, True, 0)
+    cat_box.pack_start(btn_import_preset, False, False, 0)
+    content.pack_start(cat_box, False, False, 0)
+
+    lbl_preset_desc = Gtk.Label(label=DNS_PRESET_CATALOG[0]["desc"], xalign=0)
+    lbl_preset_desc.set_line_wrap(True)
+    content.pack_start(lbl_preset_desc, False, False, 0)
+
+    def reload_store():
+        store.clear()
+        for k, v in DNS_PROFILES.items():
+            srvs_txt = "auto / tunel (revert)" if v.get("revert") else ", ".join(v.get("servers") or [])
+            typ_txt = "własny" if v.get("custom") else "wbudowany"
+            store.append([k, srvs_txt, typ_txt])
+
+    def on_preset_changed(_c):
+        idx = cmb_preset.get_active()
+        if 0 <= idx < len(DNS_PRESET_CATALOG):
+            lbl_preset_desc.set_text(DNS_PRESET_CATALOG[idx]["desc"])
+
+    def on_add_custom(_b):
+        pname = ent_name.get_text().strip()
+        raw_s = ent_servers.get_text().strip()
+        if not pname:
+            show_message("Profile DNS", "Podaj nazwę profilu DNS.", Gtk.MessageType.WARNING)
+            return
+        if pname in DNS_PROFILES and not DNS_PROFILES[pname].get("custom"):
+            show_message("Profile DNS", "Nie można nadpisać wbudowanego profilu.", Gtk.MessageType.WARNING)
+            return
+        try:
+            servers = _parse_dns_servers_input(raw_s)
+        except ValueError as err:
+            show_message("Profile DNS", f"Niepoprawny adres IP DNS:\n{err}", Gtk.MessageType.WARNING)
+            return
+        if not servers:
+            show_message("Profile DNS", "Podaj przynajmniej jeden poprawny adres IP DNS.", Gtk.MessageType.WARNING)
+            return
+
+        DNS_PROFILES[pname] = {
+            "label": f"{pname} ({', '.join(servers)})",
+            "servers": servers,
+            "revert": False,
+            "custom": True,
+        }
+        save_config()
+        rebuild_dns_submenu()
+        reload_store()
+        ent_name.set_text("")
+        ent_servers.set_text("")
+
+    def on_import_preset(_b):
+        idx = cmb_preset.get_active()
+        if not (0 <= idx < len(DNS_PRESET_CATALOG)):
+            return
+        preset = DNS_PRESET_CATALOG[idx]
+        pname = preset["name"]
+        DNS_PROFILES[pname] = {
+            "label": preset["label"],
+            "servers": list(preset["servers"]),
+            "revert": False,
+            "custom": True,
+        }
+        save_config()
+        rebuild_dns_submenu()
+        reload_store()
+        show_message("Profile DNS", f"Dodano profil '{pname}' do menu Profile DNS.")
+
+    def on_delete_custom(_b):
+        model, it = tree.get_selection().get_selected()
+        if not it:
+            show_message("Profile DNS", "Zaznacz profil na liście.", Gtk.MessageType.INFO)
+            return
+        pname, _, typ_txt = model[it]
+        if typ_txt != "własny":
+            show_message("Profile DNS", "Można usuwać tylko własne lub dodane z katalogu profile.", Gtk.MessageType.WARNING)
+            return
+        DNS_PROFILES.pop(pname, None)
+        if state.get("dns_profile") == pname:
+            state["dns_profile"] = "VPN"
+        save_config()
+        rebuild_dns_submenu()
+        reload_store()
+
+    cmb_preset.connect("changed", on_preset_changed)
+    btn_add.connect("clicked", on_add_custom)
+    btn_import_preset.connect("clicked", on_import_preset)
+    btn_del.connect("clicked", on_delete_custom)
+
+    reload_store()
+    dialog.show_all()
+    dialog.present()
+    dialog.run()
+    dialog.destroy()
+    return False
+
+
+def build_dns_submenu():
+    global dns_submenu_container
+    dns_submenu_container = Gtk.Menu()
+    _populate_dns_submenu(dns_submenu_container)
+    return dns_submenu_container
+
+
 def build_menu():
     global status_item, memory_summary_item, swap_rows, disk_menu, services_menu, autostart_menu
+    global net_session_item, net_day_item, net_month_item, net_quota_summary_item
 
     menu = Gtk.Menu()
 
+    # 1. Stan i szybka akcja główna
     status_item = Gtk.MenuItem(label="Kraj/IP: sprawdzanie…")
     menu.append(status_item)
 
@@ -3073,8 +4167,8 @@ def build_menu():
     item_check.connect("activate", start_check)
     menu.append(item_check)
 
-    global net_session_item, net_day_item, net_month_item, net_quota_summary_item
-    network_item = Gtk.MenuItem(label="Sieć")
+    # 2. Sieć i transfer (od podsumowania i akcji do konfiguracji i szczegółów)
+    network_item = Gtk.MenuItem(label="Sieć i transfer")
     network_menu = Gtk.Menu()
 
     net_session_item = Gtk.MenuItem(label="📶  Sesja: ↓ 0 B  ↑ 0 B")
@@ -3089,10 +4183,6 @@ def build_menu():
     net_quota_summary_item = Gtk.MenuItem(label="🟢  Quota: 3.0 GB/dzień | alarm 80%")
     network_menu.append(net_quota_summary_item)
 
-    item_quota_cfg = Gtk.MenuItem(label="⚙️  Ustaw quotę i alarm…")
-    item_quota_cfg.connect("activate", open_network_quota_dialog)
-    network_menu.append(item_quota_cfg)
-
     item_reset_day = Gtk.MenuItem(label="🔄  Resetuj licznik dzienny")
     item_reset_day.connect("activate", reset_daily_net_usage)
     network_menu.append(item_reset_day)
@@ -3101,42 +4191,51 @@ def build_menu():
     item_reset_month.connect("activate", reset_monthly_net_usage)
     network_menu.append(item_reset_month)
 
-    item_open_net_log = Gtk.MenuItem(label="📄  Otwórz log transferu (MB)")
-    item_open_net_log.connect("activate", open_network_log)
-    network_menu.append(item_open_net_log)
+    item_quota_cfg = Gtk.MenuItem(label="⚙️  Ustaw quotę i alarm…")
+    item_quota_cfg.connect("activate", open_network_quota_dialog)
+    network_menu.append(item_quota_cfg)
 
     network_menu.append(Gtk.SeparatorMenuItem())
 
-    item_diag = Gtk.MenuItem(label="Diagnostyka sieci")
+    item_diag = Gtk.MenuItem(label="🩺  Kreator diagnostyki sieci…")
     item_diag.connect("activate", network_diagnostics)
     network_menu.append(item_diag)
 
-    item_wifi = Gtk.MenuItem(label="Połącz ponownie Wi-Fi")
+    item_wifi = Gtk.MenuItem(label="📡  Połącz ponownie Wi-Fi")
     item_wifi.connect("activate", reconnect_wifi)
     network_menu.append(item_wifi)
 
-    item_dns = Gtk.MenuItem(label="Restartuj DNS")
+    dns_profiles_item = Gtk.MenuItem(label="🔀  Profile DNS")
+    dns_profiles_item.set_submenu(build_dns_submenu())
+    network_menu.append(dns_profiles_item)
+
+    item_open_net_log = Gtk.MenuItem(label="📄  Log transferu (MB)")
+    item_open_net_log.connect("activate", open_network_log)
+    network_menu.append(item_open_net_log)
+
+    item_dns = Gtk.MenuItem(label="🔁  Restartuj DNS")
     item_dns.connect(
         "activate",
         lambda _item: restart_service("systemd-resolved"),
     )
     network_menu.append(item_dns)
 
-    item_nm = Gtk.MenuItem(label="Restartuj NetworkManager")
+    item_nm = Gtk.MenuItem(label="🔁  Restartuj NetworkManager")
     item_nm.connect(
         "activate",
         lambda _item: restart_service("NetworkManager"),
     )
     network_menu.append(item_nm)
 
-    firewall_item = Gtk.MenuItem(label="Firewall")
+    firewall_item = Gtk.MenuItem(label="🛡️  Firewall")
     firewall_item.set_submenu(build_firewall_menu())
     network_menu.append(firewall_item)
 
     network_item.set_submenu(network_menu)
     menu.append(network_item)
 
-    resource_item = Gtk.MenuItem(label="Monitor CPU / RAM")
+    # 3. Wydajność (CPU / RAM / Swap)
+    resource_item = Gtk.MenuItem(label="Wydajność (CPU / RAM / Swap)")
     resource_menu = Gtk.Menu()
 
     memory_summary_item = Gtk.MenuItem(label="RAM: —  |  Swap: —")
@@ -3175,21 +4274,25 @@ def build_menu():
     resource_item.set_submenu(resource_menu)
     menu.append(resource_item)
 
-    disk_item = Gtk.MenuItem(label="Dyski")
+    # 4. Dyski i czyszczenie
+    disk_item = Gtk.MenuItem(label="Dyski i czyszczenie")
     disk_menu = Gtk.Menu()
     disk_item.set_submenu(disk_menu)
     menu.append(disk_item)
 
-    services_item = Gtk.MenuItem(label="Usługi")
+    # 5. Usługi systemowe
+    services_item = Gtk.MenuItem(label="Usługi systemowe")
     services_menu = Gtk.Menu()
     services_item.set_submenu(services_menu)
     menu.append(services_item)
 
-    autostart_item = Gtk.MenuItem(label="Autostart")
+    # 6. Autostart i kopie
+    autostart_item = Gtk.MenuItem(label="Autostart i kopie")
     autostart_menu = Gtk.Menu()
     autostart_item.set_submenu(autostart_menu)
     menu.append(autostart_item)
 
+    # 7. Wyjście
     item_quit = Gtk.MenuItem(label="Wyjście")
     item_quit.connect("activate", on_app_quit)
     menu.append(item_quit)
