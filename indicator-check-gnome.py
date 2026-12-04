@@ -14,9 +14,11 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 
@@ -63,6 +65,15 @@ DEFAULT_UFW_PROFILES = {
         "rules": [],
         "remove_rules": [],
     },
+}
+
+KNOWN_PORTS = {
+    53: "dns",
+    80: "http",
+    123: "ntp",
+    443: "https",
+    3310: "clamd",
+    5353: "mdns",
 }
 
 
@@ -273,7 +284,7 @@ class LinuxSystemMonitor:
             if len(parts) < 3:
                 continue
             _, mountpoint, fstype = parts[0], parts[1], parts[2]
-            mountpoint = mountpoint.replace("\\040", " ")
+            mountpoint = mountpoint.replace("\040", " ")
             if mountpoint in seen or fstype in SKIP_FILESYSTEMS:
                 continue
             try:
@@ -346,7 +357,7 @@ DEFAULT_NET_QUOTA = {
     "daily_limit_gb": 3.0,
     "monthly_limit_gb": 0.0,
     "alarm_percent": 80.0,
-    "tracked_interfaces": [],  # [] = auto-detect active non-loopback interfaces
+    "tracked_interfaces": [],
 }
 
 DEFAULT_NET_USAGE = {
@@ -365,8 +376,8 @@ DEFAULT_NET_USAGE = {
 NET_QUOTA = dict(DEFAULT_NET_QUOTA)
 NET_USAGE = dict(DEFAULT_NET_USAGE)
 
-_net_session_baseline = None  # dict of iface -> (rx, tx) at startup
-_net_prev_sample = None       # dict of iface -> (rx, tx) from previous sample
+_net_session_baseline = None
+_net_prev_sample = None
 _net_session_rx = 0
 _net_session_tx = 0
 
@@ -407,6 +418,11 @@ firewall_status_item = None
 firewall_profile_item = None
 ufw_ind_status_item = None
 ufw_ind_profile_item = None
+
+# Wiersze raportu UFW osadzone bezpośrednio w menu (jak w Monitor CPU / RAM)
+MAX_FW_REPORT_ROWS = 14
+ufw_report_summary_items = []
+ufw_report_rows = []
 
 
 def _read_boot_id():
@@ -556,7 +572,6 @@ def save_net_usage_state():
             "tx_bytes": d_tx,
             "total_mb": round((d_rx + d_tx) / (1024 ** 2), 2),
         }
-        # Keep last 62 days in history
         if len(_daily_history) > 62:
             for old_k in sorted(_daily_history.keys())[:-62]:
                 _daily_history.pop(old_k, None)
@@ -934,6 +949,155 @@ def apply_ufw_profile(profile_name, _item=None, ask_confirm=True):
             output or "Nie udało się zastosować profilu albo operację anulowano.",
             Gtk.MessageType.WARNING,
         )
+
+
+def _port_service_label(port_str, proto):
+    if not port_str or not port_str.isdigit():
+        return ""
+    p = int(port_str)
+    if p in KNOWN_PORTS:
+        return f" ({KNOWN_PORTS[p]})"
+    try:
+        return f" ({socket.getservbyport(p, proto.lower())})"
+    except OSError:
+        return ""
+
+
+def collect_firewall_report_data():
+    raw_parts = []
+    for log_path in ("/var/log/ufw.log", "/var/log/syslog"):
+        try:
+            p = Path(log_path)
+            if p.exists() and os.access(p, os.R_OK):
+                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if "UFW BLOCK" in line:
+                        raw_parts.append(line.strip())
+        except OSError:
+            continue
+
+    if shutil.which("journalctl"):
+        j_code, j_out = run_command(["journalctl", "-k", "--no-pager", "-n", "400"], timeout=5)
+        if j_code == 0 and j_out:
+            for line in j_out.splitlines():
+                if "UFW BLOCK" in line:
+                    raw_parts.append(line.strip())
+
+    unique_logs = sorted(set(raw_parts))
+
+    blocked_counts = Counter()
+    blocked_ips = set()
+    blocked_ports = set()
+
+    for line in unique_logs:
+        kv = dict(re.findall(r"\b([A-Z]+)=([^\s]+)", line))
+        proto = kv.get("PROTO", "-")
+        dpt = kv.get("DPT", "-")
+        spt = kv.get("SPT", "-")
+        src = kv.get("SRC", "-")
+        if src != "-":
+            blocked_ips.add(src)
+        if dpt != "-":
+            blocked_ports.add(dpt)
+        blocked_counts[(proto, dpt, spt, src)] += 1
+
+    _, ss_out = run_command(["ss", "-tunap"], timeout=6)
+    rows = []
+    seen_rows = set()
+
+    for sl in (ss_out or "").splitlines():
+        parts = sl.split()
+        if len(parts) < 5:
+            continue
+        proto = parts[0].upper()
+        if proto not in ("TCP", "UDP"):
+            continue
+
+        local_addr = parts[3]
+        peer_addr = parts[4]
+        m_loc = re.match(r"^(?:\[([^\]]+)\]|([^:%]+)(?:%[^:]+)?):([0-9]+)$", local_addr)
+        m_rem = re.match(r"^(?:\[([^\]]+)\]|([^:%]+)(?:%[^:]+)?):([0-9]+|\*)$", peer_addr)
+
+        lport = m_loc.group(3) if m_loc else "-"
+        rip = (m_rem.group(1) or m_rem.group(2)) if m_rem else peer_addr
+        rport = m_rem.group(3) if m_rem else "-"
+
+        procs = sorted(set(re.findall(r'"([^"]+)"', sl)))
+        prog_str = ", ".join(procs) if procs else "-"
+
+        is_blocked = (rip in blocked_ips) or (lport in blocked_ports) or (rport in blocked_ports)
+        cnt = blocked_counts.get((proto, lport, rport, rip), 0)
+        if is_blocked and cnt == 0:
+            for (_, b_dpt, _, b_src), b_cnt in blocked_counts.items():
+                if b_src == rip or b_dpt == lport:
+                    cnt += b_cnt
+
+        port_col = (lport + _port_service_label(lport, proto)) if lport != "-" else "-"
+        if rport.isdigit() and int(rport) in KNOWN_PORTS and lport != rport and lport != "-":
+            port_col = f"{lport} ->{KNOWN_PORTS[int(rport)]}"
+
+        status_str = f"BLOCK ({cnt}x)" if is_blocked else "OK"
+        row_key = (prog_str, status_str, proto, port_col, rip)
+        if row_key not in seen_rows:
+            seen_rows.add(row_key)
+            rows.append({
+                "blocked": is_blocked,
+                "program": prog_str,
+                "status": status_str,
+                "proto": proto,
+                "port": port_col,
+                "addr": rip,
+            })
+
+    for (b_pr, b_dpt, b_spt, b_src), b_cnt in blocked_counts.most_common():
+        already = any(r["blocked"] and (r["addr"] == b_src or r["port"].startswith(b_dpt + " ")) for r in rows)
+        if not already:
+            port_col = b_dpt + _port_service_label(b_dpt, b_pr)
+            if b_dpt.isdigit() and int(b_dpt) >= 32768 and b_spt.isdigit() and int(b_spt) in KNOWN_PORTS:
+                port_col = f"{b_dpt} <-{KNOWN_PORTS[int(b_spt)]}"
+            rows.append({
+                "blocked": True,
+                "program": "-",
+                "status": f"BLOCK ({b_cnt}x)",
+                "proto": b_pr,
+                "port": port_col,
+                "addr": b_src,
+            })
+
+    rows.sort(key=lambda r: (0 if r["blocked"] else 1, r["program"] == "-", r["program"], r["addr"], r["port"]))
+    block_rows_count = sum(1 for r in rows if r["blocked"])
+    ok_rows_count = sum(1 for r in rows if not r["blocked"])
+    return rows, len(unique_logs), block_rows_count, ok_rows_count
+
+
+def refresh_firewall_report_menu():
+    """Aktualizuje osadzone w menu wiersze raportu ruchu (jak w Monitor CPU / RAM), bez otwierania osobnego okna."""
+    if not ufw_report_rows and not ufw_report_summary_items:
+        return
+
+    rows, total_block_events, block_cnt, ok_cnt = collect_firewall_report_data()
+    summary_dot = "🔴" if total_block_events > 0 else "🟢"
+    summary_text = (
+        f"{summary_dot}  Raport: BLOCK {total_block_events} ({block_cnt})  |  OK {ok_cnt}"
+    )
+    for s_item in ufw_report_summary_items:
+        s_item.set_label(summary_text)
+
+    for row_group in ufw_report_rows:
+        for idx, item in enumerate(row_group):
+            if idx < len(rows):
+                r = rows[idx]
+                dot = "🔴" if r["blocked"] else "🟢"
+                port_part = f" :{r['port']}" if r["port"] != "-" else ""
+                item.set_label(
+                    f"{dot}  {r['program']}  |  {r['status']}  |  {r['proto']}{port_part}  |  {r['addr']}"
+                )
+                item.show()
+            else:
+                if idx == 0:
+                    item.set_label("⚪  Brak aktywnych połączeń i blokad")
+                    item.show()
+                else:
+                    item.hide()
 
 
 def open_firewall_manager_dialog(_item=None):
@@ -2301,6 +2465,7 @@ def refresh_resource_monitor():
     refresh_network_traffic_menu()
     update_top_bar_label()
     refresh_firewall_status()
+    refresh_firewall_report_menu()
 
     if memory_summary_item:
         ram_dot = get_tier_dot(memory["ram_percent"])
@@ -2363,6 +2528,7 @@ def periodic_extras():
     refresh_services_menu()
     refresh_autostart_menu()
     refresh_firewall_status()
+    refresh_firewall_report_menu()
     check_new_network_popup()
     return True
 
@@ -2402,6 +2568,25 @@ def build_process_row(key):
     return item
 
 
+def append_inline_firewall_report(target_menu):
+    """Wstawia sekcję Raportu ruchu bezpośrednio do menu (jak w Monitor CPU / RAM)."""
+    target_menu.append(Gtk.SeparatorMenuItem())
+
+    summary_item = Gtk.MenuItem(label="⚪  Raport: zbieranie danych…")
+    summary_item.set_sensitive(False)
+    target_menu.append(summary_item)
+    ufw_report_summary_items.append(summary_item)
+
+    row_group = []
+    for _ in range(MAX_FW_REPORT_ROWS):
+        r_item = Gtk.MenuItem(label="⚪  …")
+        target_menu.append(r_item)
+        row_group.append(r_item)
+    ufw_report_rows.append(row_group)
+
+    target_menu.append(Gtk.SeparatorMenuItem())
+
+
 def build_firewall_menu():
     global firewall_status_item, firewall_profile_item
 
@@ -2423,15 +2608,16 @@ def build_firewall_menu():
     firewall_menu.append(item_fw_mgr)
 
     item_fw_refresh = Gtk.MenuItem(label="Odśwież")
-    item_fw_refresh.connect("activate", refresh_firewall_status)
+    item_fw_refresh.connect("activate", lambda _w: (refresh_firewall_status(), refresh_firewall_report_menu()))
     firewall_menu.append(item_fw_refresh)
 
     item_fw_restart = Gtk.MenuItem(label="Restartuj UFW")
     item_fw_restart.connect("activate", restart_ufw)
     firewall_menu.append(item_fw_restart)
 
-    return firewall_menu
+    append_inline_firewall_report(firewall_menu)
 
+    return firewall_menu
 
 
 def _current_day_key():
@@ -2457,7 +2643,6 @@ def _get_default_route_interfaces():
 
 
 def read_proc_net_dev():
-    """Zwraca słownik {iface: (rx_bytes, tx_bytes)} z /proc/net/dev."""
     stats = {}
     try:
         raw = Path("/proc/net/dev").read_text(encoding="utf-8", errors="replace")
@@ -2488,7 +2673,6 @@ def _select_interfaces(all_stats):
     if active_routed:
         return active_routed
 
-    # Fallback: interfejsy z jakimkolwiek ruchem lub non-virtual/wl/en/tun/wg/usb
     preferred = [
         i for i in all_stats.keys()
         if i.startswith(("wl", "en", "eth", "usb", "rndis", "tun", "wg", "ppp"))
@@ -2530,7 +2714,6 @@ def _sync_net_usage_periods():
 
 
 def sample_network_traffic():
-    """Aktualizuje liczniki sesji, dnia i miesiąca oraz zwraca (sess_rx, sess_tx, day_rx, day_tx, month_rx, month_tx)."""
     global _net_session_baseline, _net_prev_sample, _net_session_rx, _net_session_tx
 
     _sync_net_usage_periods()
@@ -2544,15 +2727,12 @@ def sample_network_traffic():
         gap_rx = 0
         gap_tx = 0
         if cur_boot and _saved_boot_id == cur_boot and _saved_iface_counters:
-            # Same OS boot: add any data transferred while the indicator was closed
             for iface, (rx, tx) in cur.items():
                 if iface in _saved_iface_counters:
                     p_rx, p_tx = _saved_iface_counters[iface]
                     gap_rx += max(0, (rx - p_rx) if rx >= p_rx else rx)
                     gap_tx += max(0, (tx - p_tx) if tx >= p_tx else tx)
         elif cur_boot and cur_boot not in _counted_boot_ids:
-            # Fresh OS boot (e.g. afternoon/night session after shutdown/reboot):
-            # /proc/net/dev starts at 0 at boot, so current values are bytes used since this boot started
             _counted_boot_ids.append(cur_boot)
             for iface, (rx, tx) in cur.items():
                 gap_rx += max(0, rx)
@@ -2712,7 +2892,6 @@ def refresh_network_traffic_menu(_item=None):
     d_pct, d_dot = _quota_pct_and_dot(day_total, daily_gb, alarm_pct)
     m_pct, m_dot = _quota_pct_and_dot(month_total, monthly_gb, alarm_pct)
 
-    # Dioda główna stanu quoty
     if state.get("quota_exceeded"):
         top_dot = "🔴"
     elif state.get("quota_alarm"):
@@ -3020,6 +3199,7 @@ def build_menu():
     refresh_services_menu()
     refresh_autostart_menu()
     refresh_firewall_status()
+    refresh_firewall_report_menu()
 
     menu.show_all()
     return menu
@@ -3036,6 +3216,8 @@ def build_ufw_indicator_menu():
     ufw_ind_profile_item = Gtk.MenuItem(label="🟢  Profil: Dom")
     menu.append(ufw_ind_profile_item)
 
+    append_inline_firewall_report(menu)
+
     for pname in ("Dom", "Biuro", "Publiczny"):
         p_item = Gtk.MenuItem(label=f"Profil: {pname}")
         p_item.connect("activate", lambda _w, p=pname: apply_ufw_profile(p, ask_confirm=True))
@@ -3048,7 +3230,7 @@ def build_ufw_indicator_menu():
     menu.append(Gtk.SeparatorMenuItem())
 
     item_fw_refresh = Gtk.MenuItem(label="Odśwież status UFW")
-    item_fw_refresh.connect("activate", refresh_firewall_status)
+    item_fw_refresh.connect("activate", lambda _w: (refresh_firewall_status(), refresh_firewall_report_menu()))
     menu.append(item_fw_refresh)
 
     item_fw_restart = Gtk.MenuItem(label="Restartuj UFW")
@@ -3092,6 +3274,7 @@ def main():
     ufw_indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
     ufw_indicator.set_menu(build_ufw_indicator_menu())
     refresh_firewall_status()
+    refresh_firewall_report_menu()
     check_new_network_popup()
 
     start_check()
