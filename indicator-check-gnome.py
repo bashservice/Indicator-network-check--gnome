@@ -319,6 +319,8 @@ CACHE_DIR = Path.home() / ".cache" / APP_ID
 CONFIG_DIR = Path.home() / ".config" / APP_ID
 FLAG_DIR = CONFIG_DIR / "flags"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+NET_STATE_FILE = CONFIG_DIR / "net_usage.json"
+NET_LOG_FILE = CONFIG_DIR / "net_usage.log"
 BACKUP_ROOT = CONFIG_DIR / "backups"
 AUTOSTART_DIR = Path.home() / ".config" / "autostart"
 
@@ -340,6 +342,39 @@ UFW_PROFILES = {
 KNOWN_NETWORKS = {}
 sysmon = LinuxSystemMonitor()
 
+DEFAULT_NET_QUOTA = {
+    "daily_limit_gb": 3.0,
+    "monthly_limit_gb": 0.0,
+    "alarm_percent": 80.0,
+    "tracked_interfaces": [],  # [] = auto-detect active non-loopback interfaces
+}
+
+DEFAULT_NET_USAGE = {
+    "day_key": "",
+    "day_rx": 0,
+    "day_tx": 0,
+    "month_key": "",
+    "month_rx": 0,
+    "month_tx": 0,
+    "alarm_day_warned_80": False,
+    "alarm_day_warned_100": False,
+    "alarm_month_warned_80": False,
+    "alarm_month_warned_100": False,
+}
+
+NET_QUOTA = dict(DEFAULT_NET_QUOTA)
+NET_USAGE = dict(DEFAULT_NET_USAGE)
+
+_net_session_baseline = None  # dict of iface -> (rx, tx) at startup
+_net_prev_sample = None       # dict of iface -> (rx, tx) from previous sample
+_net_session_rx = 0
+_net_session_tx = 0
+
+net_session_item = None
+net_day_item = None
+net_month_item = None
+net_quota_summary_item = None
+
 state = {
     "ip": None,
     "country": None,
@@ -354,6 +389,9 @@ state = {
     "ufw_profile": "Dom",
     "last_net_id": None,
     "notified_net_id": None,
+    "quota_alarm": False,
+    "quota_exceeded": False,
+    "quota_max_pct": 0.0,
 }
 
 indicator = None
@@ -371,48 +409,195 @@ ufw_ind_status_item = None
 ufw_ind_profile_item = None
 
 
+def _read_boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def load_config():
-    global MONITORED_SERVICES, CHECK_INTERVAL_SECONDS, COUNTRY_FLAGS_MAP, UFW_PROFILES, KNOWN_NETWORKS
-    if not CONFIG_FILE.exists():
+    global MONITORED_SERVICES, CHECK_INTERVAL_SECONDS, COUNTRY_FLAGS_MAP, UFW_PROFILES, KNOWN_NETWORKS, NET_QUOTA, NET_USAGE
+    if CONFIG_FILE.exists():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            services = data.get("monitored_services")
+            if isinstance(services, list) and all(isinstance(x, str) for x in services):
+                MONITORED_SERVICES = services
+            interval = data.get("check_interval_seconds")
+            if isinstance(interval, int) and interval >= 5:
+                CHECK_INTERVAL_SECONDS = interval
+            flags_map = data.get("country_flags")
+            if isinstance(flags_map, dict):
+                COUNTRY_FLAGS_MAP = {str(k): str(v) for k, v in flags_map.items()}
+            prof = data.get("ufw_profile")
+            if isinstance(prof, str) and prof in DEFAULT_UFW_PROFILES:
+                state["ufw_profile"] = prof
+            saved_profiles = data.get("ufw_profiles")
+            if isinstance(saved_profiles, dict):
+                for pname, pdef in DEFAULT_UFW_PROFILES.items():
+                    raw_p = saved_profiles.get(pname)
+                    if isinstance(raw_p, dict):
+                        inc = raw_p.get("incoming") if raw_p.get("incoming") in ("allow", "deny", "reject") else pdef["incoming"]
+                        out = raw_p.get("outgoing") if raw_p.get("outgoing") in ("allow", "deny", "reject") else pdef["outgoing"]
+                        rules = raw_p.get("rules") if isinstance(raw_p.get("rules"), list) else []
+                        rem_rules = raw_p.get("remove_rules") if isinstance(raw_p.get("remove_rules"), list) else []
+                        clean_rules = [str(r).strip() for r in rules if isinstance(r, str) and str(r).strip()]
+                        clean_rem = [str(r).strip() for r in rem_rules if isinstance(r, str) and str(r).strip()]
+                        UFW_PROFILES[pname] = {
+                            "incoming": inc,
+                            "outgoing": out,
+                            "rules": clean_rules,
+                            "remove_rules": clean_rem,
+                        }
+            known = data.get("known_networks")
+            if isinstance(known, dict):
+                KNOWN_NETWORKS = {
+                    str(k): str(v)
+                    for k, v in known.items()
+                    if isinstance(k, str) and isinstance(v, str) and v in DEFAULT_UFW_PROFILES
+                }
+            q_cfg = data.get("net_quota")
+            if isinstance(q_cfg, dict):
+                d_gb = q_cfg.get("daily_limit_gb")
+                m_gb = q_cfg.get("monthly_limit_gb")
+                a_pct = q_cfg.get("alarm_percent")
+                t_if = q_cfg.get("tracked_interfaces")
+                if isinstance(d_gb, (int, float)) and d_gb >= 0:
+                    NET_QUOTA["daily_limit_gb"] = float(d_gb)
+                if isinstance(m_gb, (int, float)) and m_gb >= 0:
+                    NET_QUOTA["monthly_limit_gb"] = float(m_gb)
+                if isinstance(a_pct, (int, float)) and 1 <= a_pct <= 100:
+                    NET_QUOTA["alarm_percent"] = float(a_pct)
+                if isinstance(t_if, list) and all(isinstance(x, str) for x in t_if):
+                    NET_QUOTA["tracked_interfaces"] = [x.strip() for x in t_if if x.strip()]
+            u_cfg = data.get("net_usage")
+            if isinstance(u_cfg, dict):
+                for k in DEFAULT_NET_USAGE:
+                    if k in u_cfg:
+                        NET_USAGE[k] = u_cfg[k]
+        except Exception:
+            pass
+    load_net_usage_state()
+    _sync_net_usage_periods()
+
+
+def _atomic_write_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, path)
+
+
+_saved_boot_id = ""
+_saved_iface_counters = {}
+_counted_boot_ids = []
+_daily_history = {}
+
+
+def load_net_usage_state():
+    global _saved_boot_id, _saved_iface_counters, _counted_boot_ids, _daily_history
+    if not NET_STATE_FILE.exists():
         return
     try:
-        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        services = data.get("monitored_services")
-        if isinstance(services, list) and all(isinstance(x, str) for x in services):
-            MONITORED_SERVICES = services
-        interval = data.get("check_interval_seconds")
-        if isinstance(interval, int) and interval >= 5:
-            CHECK_INTERVAL_SECONDS = interval
-        flags_map = data.get("country_flags")
-        if isinstance(flags_map, dict):
-            COUNTRY_FLAGS_MAP = {str(k): str(v) for k, v in flags_map.items()}
-        prof = data.get("ufw_profile")
-        if isinstance(prof, str) and prof in DEFAULT_UFW_PROFILES:
-            state["ufw_profile"] = prof
-        saved_profiles = data.get("ufw_profiles")
-        if isinstance(saved_profiles, dict):
-            for pname, pdef in DEFAULT_UFW_PROFILES.items():
-                raw_p = saved_profiles.get(pname)
-                if isinstance(raw_p, dict):
-                    inc = raw_p.get("incoming") if raw_p.get("incoming") in ("allow", "deny", "reject") else pdef["incoming"]
-                    out = raw_p.get("outgoing") if raw_p.get("outgoing") in ("allow", "deny", "reject") else pdef["outgoing"]
-                    rules = raw_p.get("rules") if isinstance(raw_p.get("rules"), list) else []
-                    rem_rules = raw_p.get("remove_rules") if isinstance(raw_p.get("remove_rules"), list) else []
-                    clean_rules = [str(r).strip() for r in rules if isinstance(r, str) and str(r).strip()]
-                    clean_rem = [str(r).strip() for r in rem_rules if isinstance(r, str) and str(r).strip()]
-                    UFW_PROFILES[pname] = {
-                        "incoming": inc,
-                        "outgoing": out,
-                        "rules": clean_rules,
-                        "remove_rules": clean_rem,
-                    }
-        known = data.get("known_networks")
-        if isinstance(known, dict):
-            KNOWN_NETWORKS = {
-                str(k): str(v)
-                for k, v in known.items()
-                if isinstance(k, str) and isinstance(v, str) and v in DEFAULT_UFW_PROFILES
+        raw = json.loads(NET_STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        if isinstance(raw.get("boot_id"), str):
+            _saved_boot_id = raw["boot_id"]
+        if isinstance(raw.get("counted_boot_ids"), list):
+            _counted_boot_ids = [str(x) for x in raw["counted_boot_ids"] if isinstance(x, str)][-20:]
+        if isinstance(raw.get("daily_history"), dict):
+            _daily_history = dict(raw["daily_history"])
+        if isinstance(raw.get("last_iface_counters"), dict):
+            parsed_if = {}
+            for k, v in raw["last_iface_counters"].items():
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    parsed_if[str(k)] = (int(v[0]), int(v[1]))
+            _saved_iface_counters = parsed_if
+
+        saved_day = raw.get("day_key")
+        if isinstance(saved_day, str) and saved_day:
+            if NET_USAGE.get("day_key") != saved_day:
+                for k in ("day_key", "day_rx", "day_tx", "alarm_day_warned_80", "alarm_day_warned_100"):
+                    if k in raw:
+                        NET_USAGE[k] = raw[k]
+            else:
+                NET_USAGE["day_rx"] = max(int(NET_USAGE.get("day_rx", 0)), int(raw.get("day_rx", 0)))
+                NET_USAGE["day_tx"] = max(int(NET_USAGE.get("day_tx", 0)), int(raw.get("day_tx", 0)))
+                NET_USAGE["alarm_day_warned_80"] = bool(NET_USAGE.get("alarm_day_warned_80") or raw.get("alarm_day_warned_80"))
+                NET_USAGE["alarm_day_warned_100"] = bool(NET_USAGE.get("alarm_day_warned_100") or raw.get("alarm_day_warned_100"))
+
+        saved_month = raw.get("month_key")
+        if isinstance(saved_month, str) and saved_month:
+            if NET_USAGE.get("month_key") != saved_month:
+                for k in ("month_key", "month_rx", "month_tx", "alarm_month_warned_80", "alarm_month_warned_100"):
+                    if k in raw:
+                        NET_USAGE[k] = raw[k]
+            else:
+                NET_USAGE["month_rx"] = max(int(NET_USAGE.get("month_rx", 0)), int(raw.get("month_rx", 0)))
+                NET_USAGE["month_tx"] = max(int(NET_USAGE.get("month_tx", 0)), int(raw.get("month_tx", 0)))
+                NET_USAGE["alarm_month_warned_80"] = bool(NET_USAGE.get("alarm_month_warned_80") or raw.get("alarm_month_warned_80"))
+                NET_USAGE["alarm_month_warned_100"] = bool(NET_USAGE.get("alarm_month_warned_100") or raw.get("alarm_month_warned_100"))
+    except Exception:
+        pass
+
+
+def save_net_usage_state():
+    try:
+        cur_day = NET_USAGE.get("day_key") or _current_day_key()
+        d_rx = int(NET_USAGE.get("day_rx", 0))
+        d_tx = int(NET_USAGE.get("day_tx", 0))
+        _daily_history[cur_day] = {
+            "rx_bytes": d_rx,
+            "tx_bytes": d_tx,
+            "total_mb": round((d_rx + d_tx) / (1024 ** 2), 2),
+        }
+        # Keep last 62 days in history
+        if len(_daily_history) > 62:
+            for old_k in sorted(_daily_history.keys())[:-62]:
+                _daily_history.pop(old_k, None)
+
+        payload = dict(NET_USAGE)
+        payload["boot_id"] = _read_boot_id()
+        payload["counted_boot_ids"] = _counted_boot_ids[-20:]
+        if _net_prev_sample:
+            payload["last_iface_counters"] = {
+                k: [int(v[0]), int(v[1])] for k, v in _net_prev_sample.items()
             }
+        elif _saved_iface_counters:
+            payload["last_iface_counters"] = {
+                k: [int(v[0]), int(v[1])] for k, v in _saved_iface_counters.items()
+            }
+        payload["daily_history"] = _daily_history
+        payload["updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        _atomic_write_json(NET_STATE_FILE, payload)
+    except Exception:
+        pass
+
+
+def append_net_usage_log(event="sample"):
+    try:
+        NET_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        day_rx_mb = int(NET_USAGE.get("day_rx", 0)) / (1024 ** 2)
+        day_tx_mb = int(NET_USAGE.get("day_tx", 0)) / (1024 ** 2)
+        day_tot_mb = day_rx_mb + day_tx_mb
+        mon_rx_mb = int(NET_USAGE.get("month_rx", 0)) / (1024 ** 2)
+        mon_tx_mb = int(NET_USAGE.get("month_tx", 0)) / (1024 ** 2)
+        mon_tot_mb = mon_rx_mb + mon_tx_mb
+        sess_tot_mb = (_net_session_rx + _net_session_tx) / (1024 ** 2)
+        line = (
+            f"{now_str} | {event:<11} | "
+            f"Dzien ({NET_USAGE.get('day_key', '-')}): {day_tot_mb:8.2f} MB (↓{day_rx_mb:.2f} ↑{day_tx_mb:.2f}) | "
+            f"Miesiac ({NET_USAGE.get('month_key', '-')}): {mon_tot_mb:9.2f} MB (↓{mon_rx_mb:.2f} ↑{mon_tx_mb:.2f}) | "
+            f"Sesja: {sess_tot_mb:7.2f} MB\n"
+        )
+        with open(NET_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line)
     except Exception:
         pass
 
@@ -425,11 +610,11 @@ def save_config():
         "ufw_profile": state.get("ufw_profile", "Dom"),
         "ufw_profiles": UFW_PROFILES,
         "known_networks": KNOWN_NETWORKS,
+        "net_quota": NET_QUOTA,
+        "net_usage": NET_USAGE,
     }
-    CONFIG_FILE.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    _atomic_write_json(CONFIG_FILE, payload)
+    save_net_usage_state()
 
 
 def format_bytes(num_bytes):
@@ -551,10 +736,18 @@ def update_top_bar_label():
         return
     suffix = ""
     if state["flag_missing"] and state["code"]:
-        suffix = f"  [{state['code']}]"
+        suffix += f"  [{state['code']}]"
+    quota_dot = ""
+    if float(NET_QUOTA.get("daily_limit_gb", 0.0)) > 0 or float(NET_QUOTA.get("monthly_limit_gb", 0.0)) > 0:
+        if state.get("quota_exceeded"):
+            quota_dot = " 🔴"
+        elif state.get("quota_alarm"):
+            quota_dot = " 🟠"
+        else:
+            quota_dot = " 🟢"
     indicator.set_label(
-        f"CPU {state['cpu_total']:.0f}%  RAM {state['ram_percent']:.0f}%{suffix}",
-        "CPU 100%  RAM 100%  [XX]",
+        f"CPU {state['cpu_total']:.0f}%  RAM {state['ram_percent']:.0f}%{suffix}{quota_dot}",
+        "CPU 100%  RAM 100%  [XX] 🔴",
     )
 
 
@@ -664,7 +857,6 @@ def _rule_matches_description(rule_spec, rule_desc):
     toks = [t.lower() for t in _normalize_rule_tokens(rule_spec)]
     if not toks:
         return False
-    # Dopasuj np. "allow in on wlo1 proto tcp to any port 8080" lub port/interfejs/akcję
     meaningful = [t for t in toks if t not in ("to", "any", "proto")]
     if not meaningful:
         return False
@@ -672,12 +864,6 @@ def _rule_matches_description(rule_spec, rule_desc):
 
 
 def apply_ufw_profile(profile_name, _item=None, ask_confirm=True):
-    """
-    Stosuje ustawienia profilu bez restartowania usługi/demona ufw:
-    - ustawia polityki incoming/outgoing,
-    - usuwa wskazane w profilu reguły (jeśli występują na liście numerowanej),
-    - dopisuje reguły zdefiniowane dla profilu (ufw ...).
-    """
     if profile_name not in UFW_PROFILES:
         return
 
@@ -719,7 +905,6 @@ def apply_ufw_profile(profile_name, _item=None, ask_confirm=True):
         f"{ufw} default {out} outgoing",
     ]
 
-    # Jeśli są reguły do usunięcia przy zmianie profilu, pobierz bieżące numery i usuwaj od najwyższego numeru
     if rem_rules:
         st_code, st_out = run_command([pkexec, ufw, "status", "numbered"], timeout=20)
         if st_code == 0:
@@ -791,7 +976,6 @@ def open_firewall_manager_dialog(_item=None):
     top_bar.pack_start(btn_apply_prof, False, False, 0)
     top_bar.pack_end(btn_refresh, False, False, 0)
 
-    # Polityki domyślne profilu
     pol_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     cmb_inc = Gtk.ComboBoxText()
     for p in ("deny", "allow", "reject"):
@@ -807,7 +991,6 @@ def open_firewall_manager_dialog(_item=None):
     pol_bar.pack_start(cmb_out, False, False, 0)
     pol_bar.pack_end(btn_save_pol, False, False, 0)
 
-    # Tabela aktywnych reguł UFW
     store = Gtk.ListStore(str, str)
     tree = Gtk.TreeView(model=store)
     tree.append_column(Gtk.TreeViewColumn("Nr", Gtk.CellRendererText(), text=0))
@@ -819,7 +1002,6 @@ def open_firewall_manager_dialog(_item=None):
     scroller.set_vexpand(True)
     scroller.add(tree)
 
-    # Podgląd reguł przypisanych do profilu (dodawane i usuwane przy zmianie profilu)
     prof_rules_lbl = Gtk.Label(label="", xalign=0)
     prof_rules_lbl.set_line_wrap(True)
 
@@ -979,7 +1161,6 @@ def open_firewall_manager_dialog(_item=None):
                     pname,
                     {"incoming": "deny", "outgoing": "allow", "rules": [], "remove_rules": []},
                 )
-                # Jeśli reguła była na liście dodawanych do profilu, usuń ją stamtąd; w przeciwnym razie zanotuj do usuwania przy zmianie profilu
                 matched_add = [r for r in pdef.get("rules", []) if _rule_matches_description(r, rule_desc)]
                 if matched_add:
                     pdef["rules"] = [r for r in pdef.get("rules", []) if r not in matched_add]
@@ -1015,10 +1196,6 @@ def open_firewall_manager_dialog(_item=None):
 
 
 def get_current_network_id():
-    """
-    Zwraca identyfikator aktywnej sieci (np. 'wifi:MojeWiFi' lub 'conn:Przewodowe'),
-    ignorując interfejsy tunelowe VPN/WireGuard.
-    """
     _, out = run_command(["nmcli", "-t", "-f", "ACTIVE,TYPE,NAME", "connection", "show", "--active"], timeout=5)
     for line in out.splitlines():
         parts = line.split(":")
@@ -1125,6 +1302,7 @@ def make_placeholder():
     path = CACHE_DIR / "unknown.svg"
 
     if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             """<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24"
             viewBox="0 0 36 24">
@@ -1983,7 +2161,6 @@ def refresh_disks_menu():
 
     if not entries:
         item = Gtk.MenuItem(label="Brak dostępnych partycji")
-        item.set_sensitive(False)
         disk_menu.append(item)
     else:
         for part in entries:
@@ -1993,7 +2170,6 @@ def refresh_disks_menu():
                 f"{part['used_gb']:.1f} / {part['total_gb']:.1f} GB ({part['percent']:.0f}%)"
             )
             item = Gtk.MenuItem(label=label)
-            item.set_sensitive(False)
             disk_menu.append(item)
 
     disk_menu.show_all()
@@ -2122,6 +2298,7 @@ def refresh_resource_monitor():
     state["ram_percent"] = memory["ram_percent"]
     state["swap_percent"] = memory["swap_percent"]
 
+    refresh_network_traffic_menu()
     update_top_bar_label()
     refresh_firewall_status()
 
@@ -2181,6 +2358,7 @@ def refresh_resource_monitor():
 
 
 def periodic_extras():
+    refresh_network_traffic_menu()
     refresh_disks_menu()
     refresh_services_menu()
     refresh_autostart_menu()
@@ -2230,11 +2408,9 @@ def build_firewall_menu():
     firewall_menu = Gtk.Menu()
 
     firewall_status_item = Gtk.MenuItem(label="UFW: sprawdzanie…")
-    firewall_status_item.set_sensitive(False)
     firewall_menu.append(firewall_status_item)
 
     firewall_profile_item = Gtk.MenuItem(label="🟢  Profil: Dom")
-    firewall_profile_item.set_sensitive(False)
     firewall_menu.append(firewall_profile_item)
 
     for pname in ("Dom", "Biuro", "Publiczny"):
@@ -2257,21 +2433,500 @@ def build_firewall_menu():
     return firewall_menu
 
 
+
+def _current_day_key():
+    return datetime.date.today().strftime("%Y-%m-%d")
+
+
+def _current_month_key():
+    return datetime.date.today().strftime("%Y-%m")
+
+
+def _get_default_route_interfaces():
+    ifaces = []
+    try:
+        out = Path("/proc/net/route").read_text(encoding="utf-8", errors="replace")
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] != "lo":
+                if parts[0] not in ifaces:
+                    ifaces.append(parts[0])
+    except OSError:
+        pass
+    return ifaces
+
+
+def read_proc_net_dev():
+    """Zwraca słownik {iface: (rx_bytes, tx_bytes)} z /proc/net/dev."""
+    stats = {}
+    try:
+        raw = Path("/proc/net/dev").read_text(encoding="utf-8", errors="replace")
+        for line in raw.splitlines()[2:]:
+            if ":" not in line:
+                continue
+            iface_part, data_part = line.split(":", 1)
+            iface = iface_part.strip()
+            if not iface or iface == "lo":
+                continue
+            fields = data_part.split()
+            if len(fields) >= 10:
+                rx = int(fields[0])
+                tx = int(fields[8])
+                stats[iface] = (rx, tx)
+    except (OSError, ValueError):
+        pass
+    return stats
+
+
+def _select_interfaces(all_stats):
+    configured = [i.strip() for i in NET_QUOTA.get("tracked_interfaces", []) if str(i).strip()]
+    if configured:
+        return [i for i in configured if i in all_stats]
+
+    routed = _get_default_route_interfaces()
+    active_routed = [i for i in routed if i in all_stats]
+    if active_routed:
+        return active_routed
+
+    # Fallback: interfejsy z jakimkolwiek ruchem lub non-virtual/wl/en/tun/wg/usb
+    preferred = [
+        i for i in all_stats.keys()
+        if i.startswith(("wl", "en", "eth", "usb", "rndis", "tun", "wg", "ppp"))
+    ]
+    return preferred if preferred else list(all_stats.keys())
+
+
+_last_net_log_ts = 0.0
+
+
+def _sync_net_usage_periods():
+    today_k = _current_day_key()
+    month_k = _current_month_key()
+    changed = False
+
+    if NET_USAGE.get("day_key") != today_k:
+        if NET_USAGE.get("day_key"):
+            append_net_usage_log("day_close")
+        NET_USAGE["day_key"] = today_k
+        NET_USAGE["day_rx"] = 0
+        NET_USAGE["day_tx"] = 0
+        NET_USAGE["alarm_day_warned_80"] = False
+        NET_USAGE["alarm_day_warned_100"] = False
+        changed = True
+
+    if NET_USAGE.get("month_key") != month_k:
+        if NET_USAGE.get("month_key"):
+            append_net_usage_log("month_close")
+        NET_USAGE["month_key"] = month_k
+        NET_USAGE["month_rx"] = 0
+        NET_USAGE["month_tx"] = 0
+        NET_USAGE["alarm_month_warned_80"] = False
+        NET_USAGE["alarm_month_warned_100"] = False
+        changed = True
+
+    if changed:
+        save_net_usage_state()
+    return changed
+
+
+def sample_network_traffic():
+    """Aktualizuje liczniki sesji, dnia i miesiąca oraz zwraca (sess_rx, sess_tx, day_rx, day_tx, month_rx, month_tx)."""
+    global _net_session_baseline, _net_prev_sample, _net_session_rx, _net_session_tx
+
+    _sync_net_usage_periods()
+    all_stats = read_proc_net_dev()
+    selected = _select_interfaces(all_stats)
+    cur = {i: all_stats[i] for i in selected}
+
+    if _net_session_baseline is None:
+        _net_session_baseline = dict(cur)
+        cur_boot = _read_boot_id()
+        gap_rx = 0
+        gap_tx = 0
+        if cur_boot and _saved_boot_id == cur_boot and _saved_iface_counters:
+            # Same OS boot: add any data transferred while the indicator was closed
+            for iface, (rx, tx) in cur.items():
+                if iface in _saved_iface_counters:
+                    p_rx, p_tx = _saved_iface_counters[iface]
+                    gap_rx += max(0, (rx - p_rx) if rx >= p_rx else rx)
+                    gap_tx += max(0, (tx - p_tx) if tx >= p_tx else tx)
+        elif cur_boot and cur_boot not in _counted_boot_ids:
+            # Fresh OS boot (e.g. afternoon/night session after shutdown/reboot):
+            # /proc/net/dev starts at 0 at boot, so current values are bytes used since this boot started
+            _counted_boot_ids.append(cur_boot)
+            for iface, (rx, tx) in cur.items():
+                gap_rx += max(0, rx)
+                gap_tx += max(0, tx)
+
+        _net_prev_sample = dict(cur)
+        if gap_rx > 0 or gap_tx > 0:
+            NET_USAGE["day_rx"] = int(NET_USAGE.get("day_rx", 0)) + gap_rx
+            NET_USAGE["day_tx"] = int(NET_USAGE.get("day_tx", 0)) + gap_tx
+            NET_USAGE["month_rx"] = int(NET_USAGE.get("month_rx", 0)) + gap_rx
+            NET_USAGE["month_tx"] = int(NET_USAGE.get("month_tx", 0)) + gap_tx
+            save_config()
+        else:
+            save_net_usage_state()
+
+        return (
+            _net_session_rx,
+            _net_session_tx,
+            int(NET_USAGE.get("day_rx", 0)),
+            int(NET_USAGE.get("day_tx", 0)),
+            int(NET_USAGE.get("month_rx", 0)),
+            int(NET_USAGE.get("month_tx", 0)),
+        )
+
+    prev = _net_prev_sample or {}
+    delta_rx_total = 0
+    delta_tx_total = 0
+
+    for iface, (rx, tx) in cur.items():
+        if iface in prev:
+            p_rx, p_tx = prev[iface]
+            drx = (rx - p_rx) if rx >= p_rx else rx
+            dtx = (tx - p_tx) if tx >= p_tx else tx
+        else:
+            drx = rx
+            dtx = tx
+        delta_rx_total += max(0, drx)
+        delta_tx_total += max(0, dtx)
+
+    _net_prev_sample = dict(cur)
+
+    if delta_rx_total > 0 or delta_tx_total > 0:
+        global _last_net_log_ts
+        _net_session_rx += delta_rx_total
+        _net_session_tx += delta_tx_total
+        NET_USAGE["day_rx"] = int(NET_USAGE.get("day_rx", 0)) + delta_rx_total
+        NET_USAGE["day_tx"] = int(NET_USAGE.get("day_tx", 0)) + delta_tx_total
+        NET_USAGE["month_rx"] = int(NET_USAGE.get("month_rx", 0)) + delta_rx_total
+        NET_USAGE["month_tx"] = int(NET_USAGE.get("month_tx", 0)) + delta_tx_total
+        save_config()
+        now_ts = datetime.datetime.now().timestamp()
+        if now_ts - _last_net_log_ts >= 300:
+            _last_net_log_ts = now_ts
+            append_net_usage_log("periodic")
+
+    return (
+        _net_session_rx,
+        _net_session_tx,
+        int(NET_USAGE.get("day_rx", 0)),
+        int(NET_USAGE.get("day_tx", 0)),
+        int(NET_USAGE.get("month_rx", 0)),
+        int(NET_USAGE.get("month_tx", 0)),
+    )
+
+
+def _quota_pct_and_dot(used_bytes, limit_gb, alarm_pct):
+    if not limit_gb or limit_gb <= 0:
+        return None, "🟢"
+    limit_bytes = float(limit_gb) * (1024 ** 3)
+    pct = (float(used_bytes) / limit_bytes) * 100.0
+    warn_at = float(alarm_pct or 80.0)
+    if pct >= 100.0:
+        dot = "🔴"
+    elif pct >= warn_at:
+        dot = "🟠"
+    elif pct >= warn_at * 0.75:
+        dot = "🟡"
+    else:
+        dot = "🟢"
+    return pct, dot
+
+
+def _show_quota_warning_popup(period_label, used_bytes, limit_gb, pct, is_exceeded):
+    used_str = format_bytes(used_bytes)
+    limit_str = f"{limit_gb:.2f} GB"
+    title = "Quota danych przekroczona!" if is_exceeded else "Alarm quoty danych!"
+    msg = (
+        f"Okres: {period_label}\n"
+        f"Wykorzystano: {used_str} z {limit_str} ({pct:.1f}%)\n"
+        f"Próg alarmu: {float(NET_QUOTA.get('alarm_percent', 80.0)):.0f}%\n\n"
+        "Sprawdź transfer na hotspotzie smartfona, aby uniknąć przekroczenia pakietu."
+    )
+    show_message(title, msg, Gtk.MessageType.WARNING)
+
+
+def evaluate_quota_alarms(day_total, month_total):
+    alarm_pct = float(NET_QUOTA.get("alarm_percent", 80.0))
+    daily_gb = float(NET_QUOTA.get("daily_limit_gb", 0.0))
+    monthly_gb = float(NET_QUOTA.get("monthly_limit_gb", 0.0))
+
+    max_pct = 0.0
+    any_alarm = False
+    any_exceeded = False
+
+    if daily_gb > 0:
+        d_pct, _ = _quota_pct_and_dot(day_total, daily_gb, alarm_pct)
+        if d_pct is not None:
+            max_pct = max(max_pct, d_pct)
+            if d_pct >= alarm_pct:
+                any_alarm = True
+            if d_pct >= 100.0:
+                any_exceeded = True
+                if not NET_USAGE.get("alarm_day_warned_100"):
+                    NET_USAGE["alarm_day_warned_100"] = True
+                    NET_USAGE["alarm_day_warned_80"] = True
+                    save_config()
+                    GLib.idle_add(_show_quota_warning_popup, "Dzienny", day_total, daily_gb, d_pct, True)
+            elif d_pct >= alarm_pct and not NET_USAGE.get("alarm_day_warned_80"):
+                NET_USAGE["alarm_day_warned_80"] = True
+                save_config()
+                GLib.idle_add(_show_quota_warning_popup, "Dzienny", day_total, daily_gb, d_pct, False)
+
+    if monthly_gb > 0:
+        m_pct, _ = _quota_pct_and_dot(month_total, monthly_gb, alarm_pct)
+        if m_pct is not None:
+            max_pct = max(max_pct, m_pct)
+            if m_pct >= alarm_pct:
+                any_alarm = True
+            if m_pct >= 100.0:
+                any_exceeded = True
+                if not NET_USAGE.get("alarm_month_warned_100"):
+                    NET_USAGE["alarm_month_warned_100"] = True
+                    NET_USAGE["alarm_month_warned_80"] = True
+                    save_config()
+                    GLib.idle_add(_show_quota_warning_popup, "Miesięczny", month_total, monthly_gb, m_pct, True)
+            elif m_pct >= alarm_pct and not NET_USAGE.get("alarm_month_warned_80"):
+                NET_USAGE["alarm_month_warned_80"] = True
+                save_config()
+                GLib.idle_add(_show_quota_warning_popup, "Miesięczny", month_total, monthly_gb, m_pct, False)
+
+    state["quota_alarm"] = any_alarm
+    state["quota_exceeded"] = any_exceeded
+    state["quota_max_pct"] = max_pct
+
+
+def refresh_network_traffic_menu(_item=None):
+    sess_rx, sess_tx, day_rx, day_tx, month_rx, month_tx = sample_network_traffic()
+    day_total = day_rx + day_tx
+    month_total = month_rx + month_tx
+
+    evaluate_quota_alarms(day_total, month_total)
+
+    daily_gb = float(NET_QUOTA.get("daily_limit_gb", 0.0))
+    monthly_gb = float(NET_QUOTA.get("monthly_limit_gb", 0.0))
+    alarm_pct = float(NET_QUOTA.get("alarm_percent", 80.0))
+
+    d_pct, d_dot = _quota_pct_and_dot(day_total, daily_gb, alarm_pct)
+    m_pct, m_dot = _quota_pct_and_dot(month_total, monthly_gb, alarm_pct)
+
+    # Dioda główna stanu quoty
+    if state.get("quota_exceeded"):
+        top_dot = "🔴"
+    elif state.get("quota_alarm"):
+        top_dot = "🟠"
+    else:
+        top_dot = "🟢"
+
+    if net_session_item:
+        net_session_item.set_label(
+            f"📶  Sesja: ↓ {format_bytes(sess_rx)}  ↑ {format_bytes(sess_tx)}"
+        )
+
+    if net_day_item:
+        if daily_gb > 0 and d_pct is not None:
+            net_day_item.set_label(
+                f"{d_dot}  Dziś: {format_bytes(day_total)} / {daily_gb:.1f} GB ({d_pct:.0f}%) "
+                f"[↓{format_bytes(day_rx)} ↑{format_bytes(day_tx)}]"
+            )
+        else:
+            net_day_item.set_label(
+                f"🟢  Dziś: {format_bytes(day_total)} [↓{format_bytes(day_rx)} ↑{format_bytes(day_tx)}]"
+            )
+
+    if net_month_item:
+        if monthly_gb > 0 and m_pct is not None:
+            net_month_item.set_label(
+                f"{m_dot}  Miesiąc: {format_bytes(month_total)} / {monthly_gb:.1f} GB ({m_pct:.0f}%) "
+                f"[↓{format_bytes(month_rx)} ↑{format_bytes(month_tx)}]"
+            )
+        else:
+            net_month_item.set_label(
+                f"🟢  Miesiąc: {format_bytes(month_total)} [↓{format_bytes(month_rx)} ↑{format_bytes(month_tx)}]"
+            )
+
+    if net_quota_summary_item:
+        m_txt = f"{monthly_gb:.1f} GB" if monthly_gb > 0 else "brak"
+        net_quota_summary_item.set_label(
+            f"{top_dot}  Quota: {daily_gb:.1f} GB/dzień | {m_txt}/mies. | alarm {alarm_pct:.0f}%"
+        )
+
+    update_top_bar_label()
+
+
+def open_network_quota_dialog(_item=None):
+    dialog = Gtk.Dialog(
+        title="Quota i monitoring transferu danych",
+        transient_for=None,
+        modal=True,
+    )
+    dialog.add_button("Anuluj", Gtk.ResponseType.CANCEL)
+    save_btn = dialog.add_button("Zapisz", Gtk.ResponseType.OK)
+    save_btn.get_style_context().add_class("suggested-action")
+    dialog.set_default_size(440, 250)
+
+    content = dialog.get_content_area()
+    content.set_spacing(10)
+    content.set_margin_top(12)
+    content.set_margin_bottom(12)
+    content.set_margin_start(12)
+    content.set_margin_end(12)
+
+    grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+
+    sp_daily = Gtk.SpinButton.new_with_range(0.0, 10000.0, 0.5)
+    sp_daily.set_digits(1)
+    sp_daily.set_value(float(NET_QUOTA.get("daily_limit_gb", 3.0)))
+
+    sp_monthly = Gtk.SpinButton.new_with_range(0.0, 100000.0, 1.0)
+    sp_monthly.set_digits(1)
+    sp_monthly.set_value(float(NET_QUOTA.get("monthly_limit_gb", 0.0)))
+
+    sp_alarm = Gtk.SpinButton.new_with_range(10.0, 100.0, 5.0)
+    sp_alarm.set_digits(0)
+    sp_alarm.set_value(float(NET_QUOTA.get("alarm_percent", 80.0)))
+
+    ent_ifaces = Gtk.Entry(placeholder_text="auto (puste = aktywny interfejs)")
+    ent_ifaces.set_text(", ".join(NET_QUOTA.get("tracked_interfaces", [])))
+
+    chk_reset_alerts = Gtk.CheckButton(label="Zresetuj flagi ostrzeżeń po zapisie")
+    chk_reset_alerts.set_active(True)
+
+    rows = [
+        ("Limit dzienny (GB, 0 = wył.):", sp_daily),
+        ("Limit miesięczny (GB, 0 = wył.):", sp_monthly),
+        ("Próg alarmu (%):", sp_alarm),
+        ("Interfejsy (np. wlo1, usb0):", ent_ifaces),
+    ]
+    for idx, (lbl_txt, widget) in enumerate(rows):
+        grid.attach(Gtk.Label(label=lbl_txt, xalign=0), 0, idx, 1, 1)
+        grid.attach(widget, 1, idx, 1, 1)
+
+    hint = Gtk.Label(
+        label="Przy przekroczeniu progu alarmu zmienia się kolor diody (🟠 / 🔴) i pojawia się popup.",
+        xalign=0,
+    )
+    hint.set_line_wrap(True)
+
+    content.pack_start(grid, False, False, 0)
+    content.pack_start(hint, False, False, 0)
+    content.pack_start(chk_reset_alerts, False, False, 0)
+    dialog.show_all()
+
+    resp = dialog.run()
+    new_daily = float(sp_daily.get_value())
+    new_monthly = float(sp_monthly.get_value())
+    new_alarm = float(sp_alarm.get_value())
+    raw_ifaces = ent_ifaces.get_text().strip()
+    reset_alerts = chk_reset_alerts.get_active()
+    dialog.destroy()
+
+    if resp != Gtk.ResponseType.OK:
+        return
+
+    NET_QUOTA["daily_limit_gb"] = new_daily
+    NET_QUOTA["monthly_limit_gb"] = new_monthly
+    NET_QUOTA["alarm_percent"] = new_alarm
+    NET_QUOTA["tracked_interfaces"] = [
+        x.strip() for x in raw_ifaces.split(",") if x.strip()
+    ]
+
+    if reset_alerts:
+        NET_USAGE["alarm_day_warned_80"] = False
+        NET_USAGE["alarm_day_warned_100"] = False
+        NET_USAGE["alarm_month_warned_80"] = False
+        NET_USAGE["alarm_month_warned_100"] = False
+
+    save_config()
+    refresh_network_traffic_menu()
+    show_message("Quota sieci", "Zapisano ustawienia quoty i alarmu transferu.")
+
+
+def reset_daily_net_usage(_item=None):
+    _sync_net_usage_periods()
+    NET_USAGE["day_rx"] = 0
+    NET_USAGE["day_tx"] = 0
+    NET_USAGE["alarm_day_warned_80"] = False
+    NET_USAGE["alarm_day_warned_100"] = False
+    save_config()
+    refresh_network_traffic_menu()
+    show_message("Transfer danych", "Zresetowano licznik dzienny.")
+
+
+def reset_monthly_net_usage(_item=None):
+    append_net_usage_log("reset_month")
+    _sync_net_usage_periods()
+    NET_USAGE["month_rx"] = 0
+    NET_USAGE["month_tx"] = 0
+    NET_USAGE["alarm_month_warned_80"] = False
+    NET_USAGE["alarm_month_warned_100"] = False
+    save_config()
+    refresh_network_traffic_menu()
+    show_message("Transfer danych", "Zresetowano licznik miesięczny.")
+
+
+def open_network_log(_item=None):
+    append_net_usage_log("manual_view")
+    run_command(["xdg-open", str(NET_LOG_FILE)], timeout=5)
+
+
+def on_app_quit(_item=None):
+    try:
+        sample_network_traffic()
+        save_config()
+        append_net_usage_log("stop")
+    except Exception:
+        pass
+    Gtk.main_quit()
+
+
 def build_menu():
     global status_item, memory_summary_item, swap_rows, disk_menu, services_menu, autostart_menu
 
     menu = Gtk.Menu()
 
     status_item = Gtk.MenuItem(label="Kraj/IP: sprawdzanie…")
-    status_item.set_sensitive(False)
     menu.append(status_item)
 
     item_check = Gtk.MenuItem(label="Sprawdź teraz")
     item_check.connect("activate", start_check)
     menu.append(item_check)
 
+    global net_session_item, net_day_item, net_month_item, net_quota_summary_item
     network_item = Gtk.MenuItem(label="Sieć")
     network_menu = Gtk.Menu()
+
+    net_session_item = Gtk.MenuItem(label="📶  Sesja: ↓ 0 B  ↑ 0 B")
+    network_menu.append(net_session_item)
+
+    net_day_item = Gtk.MenuItem(label="🟢  Dziś: 0 B")
+    network_menu.append(net_day_item)
+
+    net_month_item = Gtk.MenuItem(label="🟢  Miesiąc: 0 B")
+    network_menu.append(net_month_item)
+
+    net_quota_summary_item = Gtk.MenuItem(label="🟢  Quota: 3.0 GB/dzień | alarm 80%")
+    network_menu.append(net_quota_summary_item)
+
+    item_quota_cfg = Gtk.MenuItem(label="⚙️  Ustaw quotę i alarm…")
+    item_quota_cfg.connect("activate", open_network_quota_dialog)
+    network_menu.append(item_quota_cfg)
+
+    item_reset_day = Gtk.MenuItem(label="🔄  Resetuj licznik dzienny")
+    item_reset_day.connect("activate", reset_daily_net_usage)
+    network_menu.append(item_reset_day)
+
+    item_reset_month = Gtk.MenuItem(label="🔄  Resetuj licznik miesięczny")
+    item_reset_month.connect("activate", reset_monthly_net_usage)
+    network_menu.append(item_reset_month)
+
+    item_open_net_log = Gtk.MenuItem(label="📄  Otwórz log transferu (MB)")
+    item_open_net_log.connect("activate", open_network_log)
+    network_menu.append(item_open_net_log)
+
+    network_menu.append(Gtk.SeparatorMenuItem())
 
     item_diag = Gtk.MenuItem(label="Diagnostyka sieci")
     item_diag.connect("activate", network_diagnostics)
@@ -2306,7 +2961,6 @@ def build_menu():
     resource_menu = Gtk.Menu()
 
     memory_summary_item = Gtk.MenuItem(label="RAM: —  |  Swap: —")
-    memory_summary_item.set_sensitive(False)
     resource_menu.append(memory_summary_item)
 
     item_flush_swap = Gtk.MenuItem(label="♻️  Zwolnij Swap (swapoff / swapon)")
@@ -2336,7 +2990,6 @@ def build_menu():
     swap_rows = []
     for _ in range(5):
         srow = Gtk.MenuItem(label="⚪  Zbieranie danych Swap…")
-        srow.set_sensitive(False)
         resource_menu.append(srow)
         swap_rows.append(srow)
 
@@ -2359,9 +3012,10 @@ def build_menu():
     menu.append(autostart_item)
 
     item_quit = Gtk.MenuItem(label="Wyjście")
-    item_quit.connect("activate", Gtk.main_quit)
+    item_quit.connect("activate", on_app_quit)
     menu.append(item_quit)
 
+    refresh_network_traffic_menu()
     refresh_disks_menu()
     refresh_services_menu()
     refresh_autostart_menu()
@@ -2377,11 +3031,9 @@ def build_ufw_indicator_menu():
     menu = Gtk.Menu()
 
     ufw_ind_status_item = Gtk.MenuItem(label="UFW: sprawdzanie…")
-    ufw_ind_status_item.set_sensitive(False)
     menu.append(ufw_ind_status_item)
 
     ufw_ind_profile_item = Gtk.MenuItem(label="🟢  Profil: Dom")
-    ufw_ind_profile_item.set_sensitive(False)
     menu.append(ufw_ind_profile_item)
 
     for pname in ("Dom", "Biuro", "Publiczny"):
@@ -2414,6 +3066,13 @@ def main():
     save_config()
 
     placeholder = make_placeholder()
+    sample_network_traffic()
+    append_net_usage_log("start")
+    signal.signal(signal.SIGINT, lambda *_a: on_app_quit())
+    signal.signal(signal.SIGTERM, lambda *_a: on_app_quit())
+    if hasattr(GLib, "unix_signal_add"):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda *_a: (on_app_quit(), False)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_a: (on_app_quit(), False)[1])
 
     indicator = AyatanaAppIndicator3.Indicator.new(
         APP_ID,
