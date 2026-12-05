@@ -1,5 +1,10 @@
 # Indicator Network Check & System Monitor (GNOME)
 
+[![Linux](https://img.shields.io/badge/Platform-Linux%20(GNOME%20%2F%20Ubuntu)-FCC624?logo=linux&logoColor=black)](https://ubuntu.com/)
+[![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![GTK3](https://img.shields.io/badge/UI-GTK%203%20%2F%20AyatanaAppIndicator3-4A86CF?logo=gnome&logoColor=white)](https://www.gtk.org/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 Rozbudowany aplet zasobnika systemowego (AppIndicator) dla środowisk **GNOME / Ubuntu**, łączący monitoring połączenia sieciowego i VPN (flaga kraju wyjściowego + publiczne IP), zarządzanie zaporą **UFW**, przełączanie profili **DNS**, kontrolę limitów transferu danych (Quota), kreator diagnostyki sieci oraz lekki monitor zasobów systemowych (`CPU`, `RAM`, `Swap`, dyski, usługi `systemd` i autostart).
 
 ## Spis treści
