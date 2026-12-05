@@ -3752,6 +3752,7 @@ DNS_PROFILES = {
 }
 
 dns_status_item = None
+dns_menu_trigger_item = None
 dns_radio_items = {}
 
 
@@ -3805,6 +3806,8 @@ def _apply_dns_ui_state(profile_name):
         profile_name = "VPN"
     state["dns_profile"] = profile_name
     pdef = DNS_PROFILES[profile_name]
+    if dns_menu_trigger_item:
+        dns_menu_trigger_item.set_label(f"🌐  Profil DNS: {profile_name}")
     if dns_status_item:
         if pdef.get("revert"):
             dns_status_item.set_label(f"🌐  Profil DNS: {profile_name} (auto/tunel)")
@@ -3947,6 +3950,15 @@ def _populate_dns_submenu(sub):
     dns_status_item = Gtk.MenuItem(label="🌐  Profil DNS: sprawdzanie…")
     dns_status_item.set_sensitive(False)
     sub.append(dns_status_item)
+
+    btn_manage = Gtk.MenuItem(label="➕  Dodaj / zarządzaj profilami DNS…")
+    btn_manage.connect("activate", open_dns_profiles_dialog)
+    sub.append(btn_manage)
+
+    btn_ref = Gtk.MenuItem(label="🔄  Odśwież status DNS")
+    btn_ref.connect("activate", refresh_dns_menu)
+    sub.append(btn_ref)
+
     sub.append(Gtk.SeparatorMenuItem())
 
     group = None
@@ -3963,16 +3975,6 @@ def _populate_dns_submenu(sub):
         r_item.connect("activate", lambda w, p=pname: apply_dns_profile(p, w))
         dns_radio_items[pname] = r_item
         sub.append(r_item)
-
-    sub.append(Gtk.SeparatorMenuItem())
-
-    btn_manage = Gtk.MenuItem(label="➕  Dodaj / zarządzaj profilami DNS…")
-    btn_manage.connect("activate", open_dns_profiles_dialog)
-    sub.append(btn_manage)
-
-    btn_ref = Gtk.MenuItem(label="Odśwież status DNS")
-    btn_ref.connect("activate", refresh_dns_menu)
-    sub.append(btn_ref)
 
     refresh_dns_menu()
     sub.show_all()
@@ -4205,9 +4207,11 @@ def build_menu():
     item_wifi.connect("activate", reconnect_wifi)
     network_menu.append(item_wifi)
 
-    dns_profiles_item = Gtk.MenuItem(label="🔀  Profile DNS")
-    dns_profiles_item.set_submenu(build_dns_submenu())
-    network_menu.append(dns_profiles_item)
+    global dns_menu_trigger_item
+    cur_dns_p = state.get("dns_profile") or "VPN"
+    dns_menu_trigger_item = Gtk.MenuItem(label=f"🌐  Profil DNS: {cur_dns_p}")
+    dns_menu_trigger_item.set_submenu(build_dns_submenu())
+    network_menu.append(dns_menu_trigger_item)
 
     item_open_net_log = Gtk.MenuItem(label="📄  Log transferu (MB)")
     item_open_net_log.connect("activate", open_network_log)
